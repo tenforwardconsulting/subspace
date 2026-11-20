@@ -91,7 +91,7 @@
     become: true
 
   - name: Grab Psql version
-    shell: psql --version
+    shell: psql --version | awk '{print $3}'
     register: stats_psql_version
     when: send_stats == true and stats_url is defined and stats_api_key is defined
     tags:
