@@ -401,6 +401,18 @@
       - maintenance
       - stats
 
+  - name: Install server stats on reboot cron job
+    cron:
+      name: "Server stats on reboot"
+      special_time: reboot
+      job: sleep 60 && /opt/subspace/server-stats.sh
+      state: present
+    become: true
+    when: send_stats == true and stats_url is defined and stats_api_key is defined
+    tags:
+      - maintenance
+      - stats
+
   - name: Send server stats
     command: /opt/subspace/server-stats.sh
     become: true
@@ -412,6 +424,16 @@
   - name: Disable daily server stats cron job
     cron:
       name: "Daily server stats"
+      state: absent
+    become: true
+    when: not (send_stats == true and stats_url is defined and stats_api_key is defined)
+    tags:
+      - maintenance
+      - stats
+
+  - name: Disable server stats on reboot cron job
+    cron:
+      name: "Server stats on reboot"
       state: absent
     become: true
     when: not (send_stats == true and stats_url is defined and stats_api_key is defined)
