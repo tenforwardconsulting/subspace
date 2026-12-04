@@ -10,7 +10,7 @@ module Subspace
       # The servers can ssh to each other from --launch until --finalize or --abort, so the
       # applies that open and close that path ride along with ones those phases already run
       # instead of landing in the maintenance window.
-      INSTANCE_SSH_PHASES = %w[launching launched prepared copied cutting_over cutover]
+      INSTANCE_SSH_PHASES = %w[launching launched prepared copied cutting_over cutover aborting]
 
       PHASES = {
         check: :check,
@@ -189,7 +189,7 @@ module Subspace
       # A manifest can lie about a locally edited module, so check the source itself
       def check_module_variables!
         unless Dir.exist? module_source_dir
-          abort "#{module_source_dir} does not exist.  Run `terraform init` in config/subspace/terraform/#{env} first."
+          abort "#{module_source_dir} does not exist.  Run `terraform init` in #{Terraform.dir_for env} first."
         end
 
         variables = Dir[File.join(module_source_dir, "*.tf")].map { |file| File.read file }.join
@@ -232,7 +232,7 @@ module Subspace
       def check_state_fingerprint!
         addresses = terraform.state_list
         if addresses.empty?
-          abort "`terraform state list` returned nothing in config/subspace/terraform/#{env}.  Has it been applied?"
+          abort "`terraform state list` returned nothing in #{Terraform.dir_for env}.  Has it been applied?"
         end
 
         missing = self.class::STATE_REQUIRES.reject { |type| addresses.any? { |a| a.include? type } }
@@ -276,7 +276,7 @@ module Subspace
       # EC2 only installs the key pair at launch, so a mismatch leaves the new server
       # unreachable with nothing in the plan to show it.
       def check_subspace_key!
-        pem = "config/subspace/subspace.pem"
+        pem = subspace_pem
         authorized = terraform.key_pair_public_key
         abort "No aws_key_pair in #{env}'s terraform state to check #{pem} against." if authorized.nil?
 
@@ -355,7 +355,7 @@ module Subspace
       end
 
       def config
-        @config ||= TerraformConfig.new File.join("config/subspace/terraform", env, "main.tf")
+        @config ||= TerraformConfig.new File.join(Terraform.dir_for(env), "main.tf")
       end
 
       def address(resource)
@@ -494,6 +494,16 @@ module Subspace
         playbook_or_abort "upgrade_unquiesce", hostname
       end
 
+      def mask_cron!(hostname)
+        say "Masking cron on #{hostname} until --cutover"
+        playbook_or_abort "upgrade_mask_cron", hostname
+      end
+
+      def unmask_cron!(hostname)
+        say "Unmasking cron on #{hostname}"
+        playbook_or_abort "upgrade_unmask_cron", hostname
+      end
+
       # ---------------------------------------------------------- capistrano
 
       def capistrano_stage_path
@@ -520,6 +530,18 @@ module Subspace
         options.ami || Subspace::Ami.latest(release: ubuntu_release, profile: aws_profile, region: config.aws_region)
       end
 
+      def runs_redis?
+        File.read("config/subspace/#{env}.yml").match?(/^\s*-\s*redis\s*$/)
+      end
+
+      def redis_drain_note(hostnames)
+        <<~EOS
+
+          Redis is not copied to the new #{hostnames.one? ? "server" : "servers"}.  Jobs still queued, scheduled or retrying
+          in redis on #{hostnames.join ", "} are lost at --finalize, so check it is empty first.
+        EOS
+      end
+
       def playbook_or_abort(name, hostname, **extra_vars)
         return if playbook name, hostname, upgrade_host: hostname, **extra_vars
 
@@ -543,13 +565,13 @@ module Subspace
       end
 
       def module_dir
-        File.join "config/subspace/terraform", env, "modules", template
+        File.join Terraform.dir_for(env), "modules", template
       end
 
       def module_source_dir
         return module_dir if Dir.exist? module_dir
 
-        File.join "config/subspace/terraform", env, ".terraform/modules", config.module_name
+        File.join Terraform.dir_for(env), ".terraform/modules", config.module_name
       end
 
       def aws_profile

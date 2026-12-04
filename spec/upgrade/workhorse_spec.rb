@@ -39,11 +39,13 @@ describe Subspace::Upgrade::Workhorse do
   end
 
   let(:options) { double }
+  let(:roles) { "      - postgresql\n" }
 
   subject { described_class.new "production", options }
 
   before do
     File.write "config/subspace/terraform/production/main.tf", main_tf
+    File.write "config/subspace/production.yml", "---\n- hosts: production\n  roles:\n#{roles}"
     Subspace::Upgrade::State.create("production",
       "template" => "workhorse",
       "phase" => "prepared",
@@ -58,6 +60,7 @@ describe Subspace::Upgrade::Workhorse do
     allow(subject).to receive(:maintenance_mode!)
     allow(subject).to receive(:verify_maintenance_page!)
     allow(subject).to receive(:stop_application!)
+    allow(subject).to receive(:stop_workers!)
     allow(subject).to receive(:open_instance_ssh!)
     allow(subject).to receive(:close_instance_ssh)
     allow(subject).to receive(:check_db_copy!)
@@ -277,6 +280,33 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when the active hostname is interpolated" do
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+
+            instances = {
+              "1" = {
+                hostname      = "${var.project_environment}-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = false
+          }
+        HCL
+      end
+
+      it "refuses before recording anything", :aggregate_failures do
+        expect { subject.launch }.to raise_error SystemExit, /hostname is '\$\{var.project_environment\}-app1'/
+        expect(Subspace::Upgrade::State.read("production")["to_slot"]).to be_nil
+        expect(subject).not_to have_received :apply!
+      end
+    end
+
     context "without --ami" do
       let(:options) { double ami: nil, ubuntu_release: "noble" }
 
@@ -371,6 +401,7 @@ describe Subspace::Upgrade::Workhorse do
       allow(Subspace::Commands::Bootstrap).to receive(:new)
       allow(subject).to receive(:copy_letsencrypt!)
       allow(subject).to receive(:provision!)
+      allow(subject).to receive(:mask_cron!)
       allow(subject).to receive(:join_tailnet!)
       allow(subject).to receive(:write_capistrano_stage!)
     end
@@ -379,6 +410,13 @@ describe Subspace::Upgrade::Workhorse do
       subject.provision
 
       expect(reread_phase).to eq "prepared"
+    end
+
+    it "masks cron on the new server once provisioned, so it does not run beside the old one", :aggregate_failures do
+      subject.provision
+
+      expect(subject).to have_received(:provision!).with("production-app2").ordered
+      expect(subject).to have_received(:mask_cron!).with("production-app2").ordered
     end
 
     it "joins the tailnet before writing the stage, so the stage gets the tailscale address", :aggregate_failures do
@@ -492,8 +530,18 @@ describe Subspace::Upgrade::Workhorse do
       allow(subject).to receive(:to_public_ip).and_return "203.0.113.2"
       allow(subject).to receive(:flip_active_instance!)
       allow(subject).to receive(:promote_capistrano_stage!)
+      allow(subject).to receive(:start_application!)
+      allow(subject).to receive(:unmask_cron!)
       allow(subject).to receive(:serves_domain?).and_return true
       allow(subject).to receive(:assert_not_in_maintenance_mode!)
+    end
+
+    it "starts the new server's workers and cron once the elastic IP has moved", :aggregate_failures do
+      subject.cutover
+
+      expect(subject).to have_received(:flip_active_instance!).ordered
+      expect(subject).to have_received(:start_application!).with("production-app2").ordered
+      expect(subject).to have_received(:unmask_cron!).with("production-app2").ordered
     end
 
     it "checks the new server on its own address before moving the elastic IP", :aggregate_failures do
@@ -717,6 +765,45 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when a previous abort's terraform apply failed after main.tf was saved" do
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+            aws_region = "us-west-2"
+
+            instances = {
+              "1" = {
+                hostname      = "production-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = false
+          }
+        HCL
+      end
+
+      before do
+        Subspace::Upgrade::State.read("production").tap do |state|
+          state["phase"] = "aborting"
+          state["window_open"] = false
+        end.save
+      end
+
+      it "destroys the new slot again", :aggregate_failures do
+        subject.abort_upgrade
+
+        expect(subject).to have_received(:apply!).with({
+          %(module.workhorse.aws_instance.single["2"]) => ["delete"],
+          "module.workhorse.aws_security_group.single" => ["update"]
+        }, starting: "aborting")
+        expect(Subspace::Upgrade::State).not_to be_exist "production"
+      end
+    end
+
     context "when a previous cutover did not finish" do
       before { Subspace::Upgrade::State.read("production").tap { |state| state["phase"] = "cutting_over" }.save }
 
@@ -760,6 +847,23 @@ describe Subspace::Upgrade::Workhorse do
         "module.workhorse.aws_security_group.single" => ["update"]
       }, starting: "finalizing")
       expect(reread_phase).to eq "finalized"
+    end
+
+    it "says the redis cluster is not involved" do
+      subject.finalize
+
+      expect(subject).not_to have_received(:say).with(a_string_matching(/Redis is not copied/))
+    end
+
+    context "when the server runs redis" do
+      let(:roles) { "      - postgresql\n      - redis\n" }
+
+      it "warns that jobs left in the old server's redis are lost" do
+        subject.finalize
+
+        expect(subject).to have_received(:say)
+          .with(a_string_matching(/Jobs still queued, scheduled or retrying\s+in redis on production-app1 are lost at --finalize/))
+      end
     end
 
     it "closes ssh between the servers in the same apply that destroys the old slot" do
@@ -836,6 +940,61 @@ describe Subspace::Upgrade::Workhorse do
         }, starting: "finalizing")
         expect(subject).to have_received(:remove_host!).with("production-app1")
         expect(reread_phase).to eq "finalized"
+      end
+    end
+  end
+
+  describe "#check_remote_storage!" do
+    let(:found_none) { true }
+
+    before { allow(subject).to receive(:playbook).and_return found_none }
+
+    it "looks for files under shared on the active server" do
+      subject.send :check_remote_storage!
+
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_local_files", "production-app1", upgrade_host: "production-app1")
+    end
+
+    context "when the active server holds files the upgrade does not copy" do
+      let(:found_none) { false }
+
+      it "aborts" do
+        expect { subject.send :check_remote_storage! }.to raise_error SystemExit, /upgrade_local_files failed on production-app1/
+      end
+    end
+  end
+
+  describe "#stop_workers!" do
+    before do
+      allow(subject).to receive(:stop_workers!).and_call_original
+      allow(subject).to receive(:playbook).and_return true
+    end
+
+    it "quiesces the workers only, leaving puma serving" do
+      subject.send :stop_workers!, "production-app2"
+
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_quiesce", "production-app2", upgrade_host: "production-app2", quiesce_units: "'sidekiq*' 'resque*' 'delayed_job*'")
+    end
+  end
+
+  describe "#next_step_for" do
+    before do
+      File.write "config/subspace/inventory.yml", "all:\n  hosts:\n    production-app2:\n      ansible_host: 100.64.0.2\n  children: {}\n"
+      allow(subject).to receive(:next_step_for).and_call_original
+    end
+
+    it "says nothing about redis after the copy" do
+      expect(subject.send(:next_step_for, "copied")).not_to include "Redis is not copied"
+    end
+
+    context "when the server runs redis" do
+      let(:roles) { "      - postgresql\n      - redis\n" }
+
+      it "warns after the copy that jobs left in the old server's redis are lost" do
+        expect(subject.send(:next_step_for, "copied"))
+          .to match(/Redis is not copied to the new server\.  Jobs still queued, scheduled or retrying\n\s*in redis on production-app1 are lost at --finalize/)
       end
     end
   end
@@ -940,7 +1099,31 @@ describe Subspace::Upgrade::Workhorse do
     end
 
     context "when --launch left ssh between the servers open" do
-      let(:main_tf) { super().sub("allow_instance_ssh = false", "allow_instance_ssh = true") }
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+            aws_region = "us-west-2"
+
+            instances = {
+              "1" = {
+                hostname      = "production-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+              "2" = {
+                hostname      = "production-app2"
+                ami           = "ami-0def"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = true
+          }
+        HCL
+      end
 
       it "copies without an apply" do
         subject.copy_db
@@ -954,6 +1137,14 @@ describe Subspace::Upgrade::Workhorse do
 
       expect(subject).to have_received(:check_db_copy!).with("production-app1", "production-app2", overwrite: false)
       expect(subject).to have_received(:db_copy!).with("production-app1", "production-app2", overwrite: false)
+    end
+
+    it "stops the new server's workers before copying, so they do not run the copied jobs", :aggregate_failures do
+      subject.copy_db
+
+      expect(subject).to have_received(:stop_application!).with("production-app1").ordered
+      expect(subject).to have_received(:stop_workers!).with("production-app2").ordered
+      expect(subject).to have_received(:db_copy!).ordered
     end
 
     it "records the site's response and checks the destination before opening the window", :aggregate_failures do

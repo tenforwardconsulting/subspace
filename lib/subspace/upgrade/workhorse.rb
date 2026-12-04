@@ -45,6 +45,7 @@ module Subspace
         Subspace::Commands::Bootstrap.new [state["to_hostname"]], options
         copy_letsencrypt!
         provision! state["to_hostname"]
+        mask_cron! state["to_hostname"]
         join_tailnet! state["to_hostname"]
         write_capistrano_stage!
 
@@ -78,6 +79,7 @@ module Subspace
         maintenance_mode! :on, state["from_hostname"]
         verify_maintenance_page! state["from_hostname"]
         stop_application! state["from_hostname"]
+        stop_workers! state["to_hostname"]
 
         state["db_copy_started"] = true
         state.save
@@ -106,6 +108,8 @@ module Subspace
 
         flip_active_instance! state["to_slot"]
         promote_capistrano_stage!
+        start_application! state["to_hostname"]
+        unmask_cron! state["to_hostname"]
 
         # Recorded before the checks below: the elastic IP has moved, so the new server is
         # live and `--abort` must never be able to destroy it.
@@ -134,7 +138,7 @@ module Subspace
         remove_host! state["to_hostname"]
         FileUtils.rm_f capistrano_stage_path
 
-        config.remove_instance state["to_slot"]
+        config.remove_instance state["to_slot"] if config.instances.key? state["to_slot"]
         config.allow_instance_ssh = false
         apply!(instance_ssh_change.merge(address(%(aws_instance.single["#{state["to_slot"]}"])) => ["delete"]),
           starting: "aborting")
@@ -154,6 +158,7 @@ module Subspace
           say "This permanently destroys #{state["from_hostname"]} (slot #{state["from_slot"]}) and its database."
           say "After this there is no way back, only the dump this step takes and the backup you took"
           say "yourself at --launch."
+          say redis_drain_note([state["from_hostname"]]) if runs_redis?
           abort "Aborted." unless ask("Type #{state["from_hostname"]} to confirm: ").strip == state["from_hostname"]
 
           backup_database! state["from_hostname"]
@@ -176,7 +181,22 @@ module Subspace
       private
 
       def from_hostname
-        config.hostname_for config.active_instance
+        hostname = config.hostname_for config.active_instance
+        if hostname.include? "${"
+          abort "Slot #{config.active_instance}'s hostname is '#{hostname}'.  Replace it in #{config.path} with " \
+            "the literal name terraform gives it, then check `terraform plan` shows no changes."
+        end
+        hostname
+      end
+
+      def check_remote_storage!
+        super
+        playbook_or_abort "upgrade_local_files", from_hostname
+      end
+
+      def stop_workers!(hostname)
+        say "Stopping the workers on #{hostname} so they do not run the copied jobs before --cutover"
+        playbook_or_abort "upgrade_quiesce", hostname, quiesce_units: "'sidekiq*' 'resque*' 'delayed_job*'"
       end
 
       def add_next_instance!
@@ -388,7 +408,9 @@ module Subspace
             #{state["to_hostname"]} is running (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}) but not provisioned yet.
 
               1. Commit the config diff
-              2. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
+              2. Create a reusable, tagged tailscale auth key (1-day expiry) and set tailscale_auth_key
+                 in the #{env} vault, so --provision can join #{state["to_hostname"]} to the tailnet
+              3. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
 
             #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
           EOS
@@ -406,14 +428,10 @@ module Subspace
           <<~EOS
             #{state["to_hostname"]} is provisioned at #{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")} (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}).
 
-              1. Join #{state["to_hostname"]} to the tailnet: create a reusable, tagged tailscale auth key
-                 (1-day expiry), set tailscale_auth_key in the #{env} vault, then
-                 subspace provision #{env} --tags=tailscale_reauth --limit #{state["to_hostname"]}
-              2. replace the ips in deploy/#{env}.rb and inventory.yml
-              3. bundle exec cap #{env}_upgrade deploy
-              4. Verify the app: ssh in, check the logs, and browse https://<address>/ (expect a
+              1. bundle exec cap #{env}_upgrade deploy
+              2. Verify the app: ssh in, check the logs, and browse https://<address>/ (expect a
                  certificate warning), or map your domain to it in /etc/hosts for a faithful test
-              5. subspace upgrade #{env} --copy-db
+              3. subspace upgrade #{env} --copy-db
 
             #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
           EOS
@@ -422,7 +440,7 @@ module Subspace
             #{state["from_hostname"]}'s database is now on #{state["to_hostname"]}, which is running the
             real data on its own address.  #{state["from_hostname"]} has puma, the workers and cron
             stopped and is showing the maintenance page, so nothing is writing to either database.
-
+            #{redis_drain_note([state["from_hostname"]]) if runs_redis?}
               1. Verify #{state["to_hostname"]} against the real data: https://#{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")}/ (expect a
                  certificate warning), or map your domain to it in /etc/hosts for a faithful test
               2. subspace upgrade #{env} --cutover   # move the elastic IP, end the window

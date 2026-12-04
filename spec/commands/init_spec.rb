@@ -50,4 +50,19 @@ describe Subspace::Commands::Init do
       end
     end
   end
+
+  describe "#set_latest_ami" do
+    subject { described_class.allocate }
+
+    before do
+      allow(subject).to receive(:project_name).and_return "test_project"
+      allow(Subspace::Ami).to receive(:latest).and_return "ami-0abc"
+    end
+
+    it "looks up the default release under the project's aws profile", :aggregate_failures do
+      expect(subject.send(:set_latest_ami)).to eq "ami-0abc"
+      expect(Subspace::Ami).to have_received(:latest)
+        .with(release: Subspace::Ami::DEFAULT_RELEASE, profile: "subspace-test_project", region: "us-west-2")
+    end
+  end
 end

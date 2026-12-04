@@ -222,6 +222,45 @@ describe Subspace::Upgrade::Workhorse do
     end
   end
 
+  describe "#status" do
+    context "with no upgrade in progress" do
+      it "says how to start one" do
+        subject.status
+
+        expect(subject).to have_received(:say).with(/No upgrade in progress for production/)
+      end
+    end
+
+    context "with the maintenance window open" do
+      before do
+        Subspace::Upgrade::State.create("production",
+          "template" => "workhorse",
+          "phase" => "prepared",
+          "window_open" => true,
+          "from_hostname" => "production-app1",
+          "to_hostname" => "production-app2").save
+      end
+
+      it "reports the window and that the servers can ssh to each other", :aggregate_failures do
+        subject.status
+
+        expect(subject).to have_received(:say).with(/maintenance window is OPEN: production-app1/)
+        expect(subject).to have_received(:say).with(/can ssh to each other until --finalize/)
+      end
+    end
+
+    context "with allow_instance_ssh left on before --launch" do
+      before { Subspace::Upgrade::State.create("production", "template" => "workhorse", "phase" => "initialized").save }
+
+      it "warns and says how to close it", :aggregate_failures do
+        subject.status
+
+        expect(subject).to have_received(:say).with(/WARNING: allow_instance_ssh is still true/)
+        expect(subject).to have_received(:say).with(/--close-instance-ssh/)
+      end
+    end
+  end
+
   describe "#check_root_outputs!" do
     context "when the root file only re-exports the whole module" do
       it "aborts naming every output the upgrade reads" do
@@ -285,7 +324,7 @@ describe Subspace::Upgrade::Workhorse do
     context "when the vendored module was cloned by git ref" do
       before do
         FileUtils.mkdir_p module_dir
-        Subspace::Upgrade::ModuleManifest.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
+        File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
       end
 
       it "tells the operator to delete the manifest" do
@@ -341,7 +380,7 @@ describe Subspace::Upgrade::Workhorse do
         let(:variables) { %w[instances active_instance] }
 
         before do
-          Subspace::Upgrade::ModuleManifest.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
+          File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
         end
 
         it "aborts naming it" do
@@ -374,7 +413,7 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
-    %w[launching launched prepared copied cutting_over cutover].each do |phase|
+    %w[launching launched prepared copied cutting_over cutover aborting].each do |phase|
       context "when #{phase}" do
         before { Subspace::Upgrade::State.create("production", "phase" => phase).save }
 
@@ -384,7 +423,7 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
-    %w[initialized finalizing finalized aborting].each do |phase|
+    %w[initialized finalizing finalized].each do |phase|
       context "when #{phase}" do
         before { Subspace::Upgrade::State.create("production", "phase" => phase).save }
 
@@ -562,6 +601,7 @@ describe Subspace::Upgrade::Workhorse do
 
   describe "#check_remote_storage!" do
     before do
+      allow(subject).to receive(:playbook).and_return true
       FileUtils.mkdir_p "config/environments"
       File.write "config/environments/production.rb", "  config.active_storage.service = :#{service}\n"
       File.write "config/storage.yml", <<~YAML
@@ -703,7 +743,7 @@ describe Subspace::Upgrade::Workhorse do
       before do
         FileUtils.mkdir_p module_dir
         File.write File.join(module_dir, "variables.tf"), "# cloned\n"
-        Subspace::Upgrade::ModuleManifest.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
+        File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
       end
 
       it "aborts and leaves it in place", :aggregate_failures do

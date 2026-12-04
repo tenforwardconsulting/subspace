@@ -2,10 +2,8 @@ require 'fileutils'
 require 'erb'
 require 'securerandom'
 require 'subspace/ami'
-require 'subspace/upgrade/module_manifest'
+require 'subspace/upgrade'
 class Subspace::Commands::Init < Subspace::Commands::Base
-  TERRAFORM_MODULES = %w[workhorse oxenwagen]
-
   def initialize(args, options)
     options.default env: "dev"
 
@@ -118,7 +116,7 @@ class Subspace::Commands::Init < Subspace::Commands::Base
   end
 
   def vendor_terraform_module
-    unless TERRAFORM_MODULES.include? @template
+    unless Subspace::Upgrade::STRATEGIES.key? @template
       say "Unknown template '#{@template}'.  No module to vendor."
       return nil
     end

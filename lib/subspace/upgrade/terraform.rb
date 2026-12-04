@@ -5,8 +5,12 @@ module Subspace
     class Terraform
       PLAN_FILE = "subspace-upgrade.tfplan"
 
+      def self.dir_for(env)
+        File.join "config/subspace/terraform", env
+      end
+
       def initialize(env)
-        @dir = File.join "config/subspace/terraform", env
+        @dir = self.class.dir_for env
       end
 
       def run(*args)
