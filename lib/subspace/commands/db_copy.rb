@@ -42,7 +42,7 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
     # Agent forwarding is how the source host reaches the destination without a
     # server-to-server key being created, and mitogen does not forward the agent.  The
     # separate control path keeps ssh from reusing a connection an earlier playbook
-    # opened without forwarding.
+    # opened without forwarding.  subspace.pem has to be in the agent being forwarded.
     with_mitogen_disabled do
       with_key_in_agent do
         unless ansible_playbook(File.join(playbook_dir, "db_copy.yml"),
@@ -76,26 +76,6 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
     instance = terraform.output("instances").values.find { |i| i["hostname"] == @destination }
     abort "#{@destination} is not in #{env}'s terraform output." if instance.nil?
     instance.fetch "private_ip"
-  end
-
-  # Ansible hands subspace.pem to ssh with -i, so it is not in the agent being forwarded.
-  def with_key_in_agent
-    pem = subspace_pem
-    return yield if key_in_agent?(pem)
-
-    unless system("ssh-add", "-t", "3600", pem)
-      abort "Could not add #{pem} to your ssh agent, which the copy forwards to #{@source}.  Is ssh-agent running?"
-    end
-    begin
-      yield
-    ensure
-      system "ssh-add", "-d", pem
-    end
-  end
-
-  def key_in_agent?(pem)
-    fingerprint = `ssh-keygen -lf #{pem}`.split[1]
-    `ssh-add -l`.lines.any? { |line| line.split[1] == fingerprint }
   end
 
   def with_mitogen_disabled

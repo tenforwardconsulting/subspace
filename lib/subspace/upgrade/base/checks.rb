@@ -113,8 +113,9 @@ module Subspace
           authorized = terraform.key_pair_public_key
           abort "No aws_key_pair in #{env}'s terraform state to check #{pem} against." if authorized.nil?
 
-          derived, _, status = Open3.capture3("ssh-keygen", "-y", "-P", "", "-f", pem)
-          abort "Could not read a public key from #{pem}." unless status.success?
+          derived, error, status = Open3.capture3("ssh-keygen", "-y", "-P", "", "-f", pem)
+          derived, error, status = Open3.capture3("ssh-keygen", "-y", "-f", pem) unless status.success?
+          abort "Could not read a public key from #{pem}: #{error.strip}" unless status.success?
           return if derived.split[0, 2] == authorized.split[0, 2]
 
           abort <<~EOS

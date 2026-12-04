@@ -48,7 +48,7 @@ module Subspace
               #{state["to_hostname"]} is provisioned at #{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")} (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}).
 
                 1. bundle exec cap #{env}_upgrade deploy
-                2. Verify the app: ssh in, check the logs, and browse https://<address>/ (expect a
+                2. Verify the app: ssh in, check the logs, and browse https://#{to_public_ip}/ (expect a
                    certificate warning), or map your domain to it in /etc/hosts for a faithful test
                 3. subspace upgrade #{env} --copy-db
 
@@ -60,8 +60,10 @@ module Subspace
               real data on its own address.  #{state["from_hostname"]} has puma, the workers and cron
               stopped and is showing the maintenance page, so nothing is writing to either database.
               #{redis_drain_note([state["from_hostname"]]) if runs_redis?}
-                1. Verify #{state["to_hostname"]} against the real data: https://#{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")}/ (expect a
+                1. Verify #{state["to_hostname"]} against the real data: https://#{to_public_ip}/ (expect a
                    certificate warning), or map your domain to it in /etc/hosts for a faithful test
+                   Don't deploy to #{env}_upgrade until --cutover is done: a deploy restarts
+                   #{state["to_hostname"]}'s workers, which would run the copied jobs early
                 2. subspace upgrade #{env} --cutover   # move the elastic IP, end the window
                    subspace upgrade #{env} --abort     # or back out: destroy #{state["to_hostname"]},
                                                        # restart #{state["from_hostname"]}

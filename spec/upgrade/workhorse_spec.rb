@@ -119,6 +119,12 @@ describe Subspace::Upgrade::Workhorse do
     end
   end
 
+  describe "#stop" do
+    it "says workhorse goes straight to --finalize" do
+      expect { subject.stop }.to raise_error SystemExit, /straight from --cutover to --finalize/
+    end
+  end
+
   describe "#launch" do
     let(:options) { double ami: "ami-0new", ubuntu_release: "noble" }
 
@@ -161,6 +167,14 @@ describe Subspace::Upgrade::Workhorse do
         "module.workhorse.aws_security_group.single" => ["update"]
       }, starting: "launching")
       expect(reread_phase).to eq "launched"
+    end
+
+    it "checks the git tree and subspace key before the terraform checks" do
+      expect(subject).to receive(:assert_clean_git_tree!).ordered
+      expect(subject).to receive(:check_subspace_key!).ordered
+      expect(subject).to receive(:check!).ordered
+
+      subject.launch
     end
 
     it "opens ssh between the servers in the same apply, so copy_db does not have to" do
@@ -404,6 +418,18 @@ describe Subspace::Upgrade::Workhorse do
       allow(subject).to receive(:mask_cron!)
       allow(subject).to receive(:join_tailnet!)
       allow(subject).to receive(:write_capistrano_stage!)
+      allow(subject).to receive(:with_key_in_agent).and_yield
+    end
+
+    it "provisions and joins the tailnet with subspace.pem in the ssh agent", :aggregate_failures do
+      in_agent = false
+      allow(subject).to receive(:with_key_in_agent) { |&block| in_agent = true; block.call; in_agent = false }
+      allow(subject).to receive(:provision!) { expect(in_agent).to be true }
+      allow(subject).to receive(:join_tailnet!) { expect(in_agent).to be true }
+
+      subject.provision
+
+      expect(subject).to have_received(:join_tailnet!)
     end
 
     it "advances to prepared" do
@@ -995,6 +1021,19 @@ describe Subspace::Upgrade::Workhorse do
     before do
       File.write "config/subspace/inventory.yml", "all:\n  hosts:\n    production-app2:\n      ansible_host: 100.64.0.2\n  children: {}\n"
       allow(subject).to receive(:next_step_for).and_call_original
+      allow(subject).to receive(:to_public_ip).and_return "203.0.113.2"
+    end
+
+    it "points verification at the new server's public address, not its tailscale address" do
+      %w[prepared copied].each do |phase|
+        text = subject.send(:next_step_for, phase)
+        expect(text).to include "https://203.0.113.2/"
+        expect(text).not_to include "https://100.64.0.2/"
+      end
+    end
+
+    it "warns against deploying to the new server before cutover" do
+      expect(subject.send(:next_step_for, "copied")).to include "Don't deploy to production_upgrade until --cutover"
     end
 
     it "says nothing about redis after the copy" do

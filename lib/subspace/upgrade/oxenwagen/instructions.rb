@@ -91,13 +91,14 @@ module Subspace
                 1. Compare #{capistrano_stage_path} with #{base_stage_path} line by line and move any
                    dropped comments or options across by hand (--cutover copies it over #{base_stage_path})
                 2. bundle exec cap #{env}_upgrade deploy
-                3. Deploy the same commit to the base stage so every web server matches:
-                   bundle exec cap #{env} deploy
-                4. Verify each new web server over the tailnet: http://<tailscale ip>/ (or map the domain
-                   to it in /etc/hosts for a faithful test -- there is no https on the instance)
-                5. Check that jobs on #{to_hostnames("worker").join ", "} are not failing: their job logs, and the
+                   Don't push to the branch #{env} deploys from until --cutover is done, so the new servers
+                   stay on the commit the old ones run (--cutover refuses if they differ)
+                3. Verify each new web server, one at a time: open a tunnel, browse http://localhost:8080,
+                   then stop the tunnel before the next
+                     #{to_hostnames("web").map { |name| "ssh -N -L 8080:localhost:80 ubuntu@#{inventory.hosts[name]&.vars&.dig("ansible_host")}" }.join("\n       ")}
+                4. Check that jobs on #{to_hostnames("worker").join ", "} are not failing: their job logs, and the
                    retry, dead or failed queues
-                6. subspace upgrade #{env} --cutover
+                5. subspace upgrade #{env} --cutover
 
               The old web servers are still serving all traffic, but the new workers are already
               running #{env}'s jobs alongside the old ones.
@@ -116,6 +117,13 @@ module Subspace
               The new set is serving through the load balancer and #{base_stage_path} now deploys to it.
               The old servers are still running but out of the load balancer and their background work
               is stopped.
+              #{redis_drain_note(from_hostnames("worker")) if runs_redis?}
+                subspace upgrade #{env} --stop       # stop the old servers, so anything still using them breaks now
+            EOS
+          when "stopped"
+            <<~EOS
+              The old servers are stopped but not destroyed.  Check that #{env} still works and that jobs
+              still run; if anything broke, start the old servers again from the AWS console.
               #{redis_drain_note(from_hostnames("worker")) if runs_redis?}
                 subspace upgrade #{env} --finalize    # destroy the old servers for good
             EOS

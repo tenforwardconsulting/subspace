@@ -93,6 +93,25 @@ module Subspace
       def subspace_pem
         "config/subspace/subspace.pem"
       end
+
+      def with_key_in_agent
+        pem = subspace_pem
+        return yield if key_in_agent?(pem)
+
+        unless system("ssh-add", "-t", "3600", pem)
+          abort "Could not add #{pem} to your ssh agent.  Is ssh-agent running?"
+        end
+        begin
+          yield
+        ensure
+          system "ssh-add", "-d", pem
+        end
+      end
+
+      def key_in_agent?(pem)
+        fingerprint = `ssh-keygen -lf #{pem}`.split[1]
+        `ssh-add -l`.lines.any? { |line| line.split[1] == fingerprint }
+      end
     end
   end
 end

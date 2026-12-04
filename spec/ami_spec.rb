@@ -25,6 +25,17 @@ describe Subspace::Ami do
     end
   end
 
+  context "with a version number instead of a release name" do
+    subject { described_class.latest release: "24.04", profile: "subspace-atlas", region: "us-west-2" }
+
+    it "matches the version in the image name" do
+      subject
+      expect(Open3).to have_received(:capture3) do |*args|
+        expect(args).to include a_string_matching(%r{ubuntu/images/hvm-ssd-gp3/ubuntu-\*-24\.04-amd64-server-})
+      end
+    end
+  end
+
   it "picks the newest image" do
     expect(subject).to eq "ami-0new"
   end

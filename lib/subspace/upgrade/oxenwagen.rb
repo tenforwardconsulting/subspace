@@ -58,19 +58,21 @@ module Subspace
         state.require_phase! "initialized", "launching"
         if state.phase == "initialized"
           check_ubuntu_release!
+          assert_clean_git_tree!
+          check_subspace_key!
           check!
           check_has_workers!
           check_elastic_ip_headroom!
-          check_subspace_key!
           check_set_is_finalized!
-          assert_clean_git_tree!
           add_next_instances!
+          open_operator_ssh!
         else
           check! clean_plan: false
         end
 
         apply!(slot_changes("web", to_slots("web"), ["create"])
-          .merge(slot_changes("worker", to_slots("worker"), ["create"])),
+          .merge(slot_changes("worker", to_slots("worker"), ["create"]))
+          .merge(operator_ssh_change),
           starting: "launching")
 
         update_inventory!
@@ -84,9 +86,13 @@ module Subspace
         state.require_phase! "launched", "prepared"
         check!
 
-        to_hostnames.each { |hostname| Subspace::Commands::Bootstrap.new [hostname], options }
-        provision! to_hostnames
-        to_hostnames.each { |hostname| join_tailnet! hostname }
+        # A new server's ubuntu user accepts only subspace.pem until it is on the tailnet.
+        with_key_in_agent do
+          to_hostnames.each { |hostname| Subspace::Commands::Bootstrap.new [hostname], options }
+          provision! to_hostnames
+          to_hostnames.each { |hostname| join_tailnet! hostname }
+        end
+        close_operator_ssh!
         to_hostnames("worker").each { |hostname| mask_cron! hostname }
         write_capistrano_stage!
 
@@ -136,9 +142,26 @@ module Subspace
         say next_step_for "cutover"
       end
 
+      def stop
+        state.require_phase! "cutover"
+        check!
+
+        old_instances = %w[web worker].flat_map { |kind| from_hostnames(kind).zip from_instance_ids(kind) }
+        say "This stops these old servers without destroying them:"
+        old_instances.each { |hostname, id| say "  #{hostname}  #{id}" }
+        say "Anything still using them breaks now, while their disks remain and they can be started"
+        say "again from the AWS console."
+        abort "Aborted." unless ask("Continue? [no] ").downcase.start_with? "y"
+
+        Ec2.stop_instances old_instances.map(&:last), profile: aws_profile, region: config.aws_region
+
+        state.advance! "stopped"
+        say next_step_for "stopped"
+      end
+
       def finalize
-        state.require_phase! "cutover", "finalizing"
-        if state.phase == "cutover"
+        state.require_phase! "stopped", "finalizing"
+        if state.phase == "stopped"
           check!
 
           say "This permanently destroys #{from_hostnames.join ", "}."
@@ -191,8 +214,10 @@ module Subspace
           map = "#{kind}_instances"
           (to_slots(kind) & config.instances(map).keys).each { |slot| config.remove_instance slot, map }
         end
+        remove_operator_ssh_cidr
         apply!(slot_changes("web", to_slots("web"), ["delete"])
-          .merge(slot_changes("worker", to_slots("worker"), ["delete"])),
+          .merge(slot_changes("worker", to_slots("worker"), ["delete"]))
+          .merge(operator_ssh_change),
           starting: "aborting")
 
         state.destroy
@@ -274,6 +299,11 @@ module Subspace
         say "Could not mask cron on #{hostname}, so cron may run on both worker sets until it is destroyed."
       end
 
+      # The ssh_cidr_blocks rule is on the internal group, which every server is in.
+      def operator_ssh_change
+        { address("aws_security_group.production-internal") => ["update"] }
+      end
+
       def apply_moves!
         if count_addresses.empty?
           abort "Nothing in #{env}'s state is still keyed by count.  It looks migrated already."
@@ -306,7 +336,8 @@ module Subspace
         hosts = from_hostnames("web") + to_hostnames("web") + to_hostnames("worker")
         return if playbook "upgrade_release", hosts, upgrade_hosts: hosts.join(",")
 
-        abort "The servers are not all on the same release, so assets would 404 during the overlap."
+        abort "The servers are not all on the same release, so assets would 404 during the overlap.  " \
+              "Deploy the same commit with both bundle exec cap #{env} deploy and bundle exec cap #{env}_upgrade deploy."
       end
 
       def write_capistrano_stage!

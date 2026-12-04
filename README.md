@@ -256,10 +256,10 @@ Once the config is migrated, the upgrade sequence is:
     subspace upgrade <env> --launch --ubuntu-release <release>  # build the new server set in terraform
                                                # put a fresh tailscale_auth_key in the vault
     subspace upgrade <env> --provision         # bootstrap/provision them and join the tailnet, re-run until it succeeds
-    bundle exec cap <env>_upgrade deploy       # deploy then verify it by hand
-    bundle exec cap <env> deploy               # deploy the same commit to the base stage
-                                               # verify over the tailnet, and check jobs on the new workers aren't failing
+    bundle exec cap <env>_upgrade deploy       # deploy the commit the old servers run; don't push to the deploy branch until --cutover is done
+                                               # verify each web server over an ssh tunnel, and check jobs on the new workers aren't failing
     subspace upgrade <env> --cutover           # attach new servers to load balancer and remove the old ones
+    subspace upgrade <env> --stop              # stop the old servers without destroying them, then check everything still works
     subspace upgrade <env> --finalize          # destroy the old servers
 
 New web servers stay out of the load balancer until `--cutover`, which attaches them,
