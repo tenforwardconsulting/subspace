@@ -1,3 +1,6 @@
+require 'subspace/upgrade/oxenwagen/slots'
+require 'subspace/upgrade/oxenwagen/load_balancer'
+require 'subspace/upgrade/oxenwagen/instructions'
 module Subspace
   module Upgrade
     # N web servers behind an ALB, with RDS and ElastiCache alongside.  An OS upgrade stands
@@ -5,6 +8,10 @@ module Subspace
     # and verifies them, hands the workers over, attaches the new web servers and waits for
     # AWS to report them healthy, drains and detaches the old ones, then destroys the old slots.
     class Oxenwagen < Base
+      include Slots
+      include LoadBalancer
+      include Instructions
+
       TEMPLATE = "oxenwagen"
       KEYED_RESOURCES = ["aws_instance.web", "aws_instance.worker"]
       REQUIRED_MODULE_VARIABLES = %w[web_instances worker_instances lb_instances]
@@ -192,8 +199,6 @@ module Subspace
 
       private
 
-      # --------------------------------------------------------- data
-
       # The db role, and so migrations, lives on a worker, and web servers must not run
       # background work or cron.
       def check_has_workers!
@@ -250,102 +255,8 @@ module Subspace
         end
       end
 
-      def add_next_instances!
-        state["to_ami"] = target_ami
-        state["ubuntu_release"] = options.ami ? options.ubuntu_release : ubuntu_release
-        %w[web worker].each { |kind| plan_slots! kind }
-        state.save
-
-        %w[web worker].each do |kind|
-          slots_for(kind).each do |from_slot, slot|
-            say "Upgrading #{template} #{env}: #{kind} slot #{from_slot} (#{slot["from_hostname"]}) => slot #{slot["to_slot"]} (#{slot["to_hostname"]})"
-          end
-        end
-      end
-
-      def plan_slots!(kind)
-        map = "#{kind}_instances"
-        existing = config.instances map
-        taken = existing.values.map { |attributes| TerraformConfig.unquote attributes["hostname"] }
-        next_key = existing.keys.map(&:to_i).max.to_i
-        slots = {}
-
-        existing.each do |from_slot, attributes|
-          next_key += 1
-          from_hostname = TerraformConfig.unquote attributes["hostname"]
-          to_hostname = next_hostname from_hostname, taken
-          taken << to_hostname
-          slots[from_slot] = {
-            "to_slot" => next_key.to_s,
-            "from_hostname" => from_hostname,
-            "to_hostname" => to_hostname,
-          }
-          config.add_instance next_key.to_s,
-            attributes.merge("hostname" => %("#{to_hostname}"), "ami" => %("#{state["to_ami"]}")),
-            map
-        end
-
-        state["#{kind}_slots"] = slots
-      end
-
-      # dev-web1 => dev-web3 when dev-web2 is taken.  The slot key and the hostname number are
-      # independent, so derive the name from the host being replaced rather than from the key.
-      def next_hostname(from_hostname, taken)
-        abort "Could not derive a hostname from '#{from_hostname}'.  Rename it to end in a number." unless from_hostname.match?(/\d\z/)
-
-        hostname = from_hostname
-        hostname = hostname.sub(/(\d+)\z/) { $1.succ } while taken.include? hostname
-        hostname
-      end
-
       def new_elastic_ips
         config.instances("web_instances").size + config.instances("worker_instances").size
-      end
-
-      def slots_for(kind)
-        state["#{kind}_slots"].to_h
-      end
-
-      def from_slots(kind)
-        slots_for(kind).keys
-      end
-
-      def to_slots(kind)
-        slots_for(kind).values.map { |slot| slot["to_slot"] }
-      end
-
-      def from_hostnames(*kinds)
-        hostnames kinds, "from_hostname"
-      end
-
-      def to_hostnames(*kinds)
-        hostnames kinds, "to_hostname"
-      end
-
-      def hostnames(kinds, key)
-        kinds = %w[web worker] if kinds.empty?
-        kinds.flat_map { |kind| slots_for(kind).values.map { |slot| slot[key] } }
-      end
-
-      def from_instance_ids(kind)
-        instance_ids kind, from_slots(kind)
-      end
-
-      def to_instance_ids(kind)
-        instance_ids kind, to_slots(kind)
-      end
-
-      def instance_ids(kind, slots)
-        output = terraform.output "#{kind}_instances"
-        slots.map { |slot| output.fetch(slot).fetch("id") }
-      end
-
-      # --------------------------------------------------------- terraform
-
-      def slot_changes(kind, slots, actions)
-        RESOURCES_PER_SLOT.fetch(kind).product(slots).to_h do |resource, slot|
-          [address(%(#{resource}["#{slot}"])), actions]
-        end
       end
 
       # Old first: a few seconds with no cron is safe, a few seconds with two is not.
@@ -359,46 +270,6 @@ module Subspace
         return if playbook "upgrade_mask_cron", hostname, upgrade_host: hostname
 
         say "Could not mask cron on #{hostname}, so cron may run on both worker sets until it is destroyed."
-      end
-
-      def attach!
-        attached = config.list_argument "lb_instances"
-        done = (to_slots("web") - attached).empty?
-        check_lb_record! "lb_attached", done, to_slots("web")
-        return if state["lb_attached"]
-
-        config.set_list_argument "lb_instances", attached | to_slots("web")
-        apply! slot_changes("lb", to_slots("web"), ["create"])
-        record_lb! "lb_attached", true
-      end
-
-      def detach!
-        attached = config.list_argument "lb_instances"
-        done = (from_slots("web") & attached).empty?
-        check_lb_record! "lb_detached", done, from_slots("web")
-        return if state["lb_detached"]
-
-        config.set_list_argument "lb_instances", attached - from_slots("web")
-        apply! slot_changes("lb", from_slots("web"), ["delete"])
-        record_lb! "lb_detached", true
-      end
-
-      def record_lb!(key, value)
-        state[key] = value
-        state.save
-      end
-
-      # upgrade.yml is written only after an apply lands, so it can only claim a step main.tf
-      # does not show if main.tf was edited by hand.  The reverse is a failed or partial apply,
-      # which re-applying finishes.
-      def check_lb_record!(key, done, slots)
-        return unless state[key] && !done
-
-        abort <<~EOS
-          #{State.path_for env} says #{key} is true, but lb_instances in #{config.path}
-          says it has not happened for slot#{"s" unless slots.one?} #{slots.join ", "}.
-          One of the two has been edited by hand.  Reconcile them before continuing.
-        EOS
       end
 
       def apply_moves!
@@ -416,71 +287,6 @@ module Subspace
         say "commit the config diff, then `subspace upgrade #{env} --check`."
       end
 
-      def detach_new!
-        attached = config.list_argument "lb_instances"
-        unless (to_slots("web") & attached).empty?
-          config.set_list_argument "lb_instances", attached - to_slots("web")
-          apply! slot_changes("lb", to_slots("web"), ["delete"])
-          record_lb! "lb_attached", false
-        end
-        return unless state.phase == "cutting_over"
-
-        wait_until_drained! to_instance_ids("web") do
-          "#{from_hostnames("web").join ", "} #{from_hostnames("web").one? ? "is" : "are"} serving.  " \
-            "Re-run `subspace upgrade #{env} --abort` to finish."
-        end
-      end
-
-      def wait_until_healthy!(instance_ids)
-        say "Waiting for AWS to report #{instance_ids.join ", "} healthy in the target group"
-        attempts = HEALTH_TIMEOUT / HEALTH_POLL_INTERVAL
-        loop do
-          states = target_states instance_ids
-          return if states.values.all? { |state| state == "healthy" }
-
-          attempts -= 1
-          if attempts.zero?
-            abort <<~EOS
-              AWS has not reported the new web servers healthy within #{HEALTH_TIMEOUT / 60} minutes:
-                #{states.map { |id, state| "#{id} #{state || "not registered"}" }.join "\n  "}
-              They are attached but taking no traffic, and #{from_hostnames("web").join ", "}
-              #{from_hostnames("web").one? ? "is" : "are"} still serving every request.  Fix them, then re-run
-              `subspace upgrade #{env} --cutover` -- or `subspace upgrade #{env} --abort`.
-            EOS
-          end
-
-          say "  #{states.reject { |_, state| state == "healthy" }.map { |id, state| "#{id} #{state || "not registered"}" }.join ", "}"
-          sleep HEALTH_POLL_INTERVAL
-        end
-      end
-
-      def wait_until_drained!(instance_ids)
-        say "Waiting for #{instance_ids.join ", "} to finish draining"
-        attempts = HEALTH_TIMEOUT / HEALTH_POLL_INTERVAL
-        loop do
-          states = target_states(instance_ids).compact
-          return if states.empty?
-
-          attempts -= 1
-          if attempts.zero?
-            abort <<~EOS
-              #{states.keys.join ", "} #{states.one? ? "is" : "are"} still registered with the target group after
-              #{HEALTH_TIMEOUT / 60} minutes.  #{yield}
-            EOS
-          end
-
-          say "  #{states.map { |id, state| "#{id} #{state}" }.join ", "}"
-          sleep HEALTH_POLL_INTERVAL
-        end
-      end
-
-      def target_states(instance_ids)
-        health = Elb.target_health terraform.output("lb_target_group_arn"), profile: aws_profile, region: config.aws_region
-        instance_ids.to_h { |id| [id, health[id]] }
-      end
-
-      # --------------------------------------------------------- application
-
       # Limited to both hosts, since the playbook reads which units the old worker runs.
       def verify_worker!(from_hostname, to_hostname)
         return if playbook "upgrade_verify_worker", [to_hostname, from_hostname], upgrade_host: to_hostname, from_host: from_hostname
@@ -494,8 +300,6 @@ module Subspace
 
         abort "The servers are not all on the same release, so assets would 404 during the overlap."
       end
-
-      # ---------------------------------------------------------- capistrano
 
       def write_capistrano_stage!
         base_stage = File.read base_stage_path
@@ -533,168 +337,6 @@ module Subspace
           .sub(/,[ \t]*user:[ \t]*(["'])[^"']*\1/, "")
           .sub(/,[ \t]*roles:[ \t]*(%w\{[^}]*\}|\[[^\]]*\])/, "")
           .sub(/[ \t]*#.*\z/, "")
-      end
-
-      # --------------------------------------------------------- output
-
-      def print_migration!
-        instances = terraform.resources.select { |resource| resource["type"] == "aws_instance" }
-        say "#{config.path} is still on #{template}'s count-based variables.  Replace"
-        say "instance_ami, web_instance_count, web_instance_type, web_volume_size and their"
-        say "worker_ equivalents in the module block with:"
-        say ""
-        %w[web worker].each do |kind|
-          say slot_map_hcl(kind, instances)
-          say ""
-        end
-        say "Re-export the module's outputs at the root of the same file, replacing the"
-        say "single `output \"inventory\" { value = module.#{config.module_name} }`:"
-        say ""
-        self.class::REQUIRED_ROOT_OUTPUTS.each do |name|
-          say %(output "#{name}" { value = module.#{config.module_name}.#{name} })
-        end
-        say ""
-        say "Add a moved block for every resource still keyed by count:"
-        say ""
-        count_addresses.each do |from|
-          say "moved {"
-          say "  from = #{from}"
-          say "  to   = #{from.sub(/\[(\d+)\]\z/) { %(["#{$1.to_i + 1}"]) }}"
-          say "}"
-        end
-        say ""
-        say "Then `subspace upgrade #{env} --revendor`, `terraform init`, and"
-        say "`subspace upgrade #{env} --migrate` again to apply them."
-      end
-
-      def slot_map_hcl(kind, instances)
-        slots = instances.select { |instance| instance["name"] == kind }.sort_by { |instance| instance["index"] }
-        lines = ["  #{kind}_instances = {"]
-        slots.each do |slot|
-          values = slot["values"]
-          lines << %(    "#{slot["index"] + 1}" = {)
-          lines << %(      hostname      = "#{values["tags"]["Name"]}")
-          lines << %(      ami           = "#{values["ami"]}")
-          lines << %(      instance_type = "#{values["instance_type"]}")
-          lines << %(      volume_size   = #{values["root_block_device"][0]["volume_size"]})
-          lines << %(      subnet_id     = "#{values["subnet_id"]}")
-          lines << "    }"
-        end
-        lines << "  }"
-        lines << "  lb_instances = [#{slots.map { |slot| %("#{slot["index"] + 1}") }.join ", "}]" if kind == "web"
-        lines.join "\n"
-      end
-
-      def slot_summary
-        %w[web worker].flat_map do |kind|
-          slots_for(kind).map do |from_slot, slot|
-            "#{kind.capitalize.ljust 7} #{from_slot} (#{slot["from_hostname"]}) => #{slot["to_slot"]} (#{slot["to_hostname"]})"
-          end
-        end
-      end
-
-      def next_step_for(phase)
-        case phase
-        when "initialized" then "subspace upgrade #{env} --launch"
-        when "launching"
-          <<~EOS
-            A previous --launch did not finish.  The new servers may or may not exist yet.
-
-              subspace upgrade #{env} --launch   # finish creating them
-              subspace upgrade #{env} --abort    # or back out: destroy them
-
-            The old set is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "launched"
-          <<~EOS
-            The new servers are running but not provisioned yet and are out of the load balancer.
-            #{redis_address_note if runs_redis?}
-              1. Commit the config diff
-              2. Create a reusable, tagged tailscale auth key (1-day expiry) and set tailscale_auth_key
-                 in the #{env} vault, so --provision can join the new servers to the tailnet
-              3. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
-
-            The old set is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "prepared"
-          <<~EOS
-            The new servers are provisioned at their tailscale addresses:
-              #{to_hostnames.map { |name| "#{name} #{inventory.hosts[name]&.vars&.dig("ansible_host")}" }.join("\n  ")}
-
-              1. Compare #{capistrano_stage_path} with #{base_stage_path} line by line and move any
-                 dropped comments or options across by hand (--cutover copies it over #{base_stage_path})
-              2. bundle exec cap #{env}_upgrade deploy
-              3. Deploy the same commit to the base stage so every web server matches:
-                 bundle exec cap #{env} deploy
-              4. Verify each new web server over the tailnet: http://<tailscale ip>/ (or map the domain
-                 to it in /etc/hosts for a faithful test -- there is no https on the instance)
-              5. subspace upgrade #{env} --cutover
-
-            The old set is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "cutting_over"
-          <<~EOS
-            A previous --cutover did not finish.  #{State.path_for env} records the attach of
-            #{to_hostnames("web").join ", "} as #{state["lb_attached"] ? "applied" : "not applied"} and the detach of #{from_hostnames("web").join ", "}
-            as #{state["lb_detached"] ? "applied" : "not applied"}.  lb_instances in #{config.path} is what is really in the load balancer.
-
-              subspace upgrade #{env} --cutover   # finish moving traffic to the new set
-              subspace upgrade #{env} --abort     # or back out, until the old servers have been detached
-          EOS
-        when "cutover"
-          <<~EOS
-            The new set is serving through the load balancer and #{base_stage_path} now deploys to it.
-            The old servers are still running but out of the load balancer and their background work
-            is stopped.
-            #{redis_drain_note(from_hostnames("worker")) if runs_redis?}
-              subspace upgrade #{env} --finalize    # destroy the old servers for good
-          EOS
-        when "finalizing"
-          <<~EOS
-            A previous --finalize did not finish.  Some old servers may already be destroyed.
-
-              subspace upgrade #{env} --finalize   # finish destroying the old set
-          EOS
-        when "aborting"
-          <<~EOS
-            The old set is back in service.  The new servers have not been destroyed yet.
-
-              subspace upgrade #{env} --abort   # destroy the new servers
-          EOS
-        when "finalized" then "Nothing.  This upgrade is done -- commit the config diff and delete #{State.path_for env}."
-        end
-      end
-
-      def redis_address_note
-        output = terraform.output "worker_instances"
-        moves = slots_for("worker").map do |from_slot, slot|
-          "#{output.fetch(from_slot).fetch("private_ip")} (#{slot["from_hostname"]}) => " \
-            "#{output.fetch(slot["to_slot"]).fetch("private_ip")} (#{slot["to_hostname"]})"
-        end
-
-        <<~EOS
-
-          #{env} runs redis on its workers, so the new set's redis is on a new address.  Before
-          --provision, replace the old worker's private IP wherever #{env} names it (redis_bind,
-          REDIS_URL, cable.yml):
-            #{moves.join "\n  "}
-        EOS
-      end
-
-      def migration_instructions
-        <<~EOS
-          To migrate #{env} (one time, no downtime):
-
-            1. Print the slot maps, root outputs and moved blocks, read from live state:
-                 subspace upgrade #{env} --migrate
-            2. Paste them into #{config.path} as it says.
-            3. Re-vendor and install the module:
-                 subspace upgrade #{env} --revendor   # copies the module from subspace #{Subspace::VERSION}, keeps a .bak
-                 terraform init
-            4. Apply the moves in one reviewed plan that must change no resource:
-                 subspace upgrade #{env} --migrate
-            5. Delete the moved blocks and commit the config diff.
-        EOS
       end
     end
   end

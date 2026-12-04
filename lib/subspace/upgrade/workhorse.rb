@@ -1,10 +1,13 @@
 require 'digest'
+require 'subspace/upgrade/workhorse/instructions'
 module Subspace
   module Upgrade
     # One server, postgres and redis on the box, an elastic IP in front.  The upgrade
     # stands a second instance slot up beside the first, copies the database across in a
     # maintenance window, and moves the elastic IP.
     class Workhorse < Base
+      include Instructions
+
       TEMPLATE = "workhorse"
       KEYED_RESOURCES = ["aws_instance.single"]
       REQUIRED_MODULE_VARIABLES = %w[instances active_instance allow_instance_ssh]
@@ -238,8 +241,6 @@ module Subspace
         hostname
       end
 
-      # ------------------------------------------------------------- data
-
       # Subspace does not take this one.  A dump nobody has restored is not a backup, and
       # verifying it means loading it somewhere only you have.
       def confirm_database_backup!(hostname)
@@ -273,8 +274,6 @@ module Subspace
       def check_db_copy!(source, destination, overwrite:)
         Subspace::Commands::DbCopy.new [source, destination], options, overwrite: overwrite, check_only: true
       end
-
-      # --------------------------------------------------------- application
 
       def maintenance_mode!(on_or_off, hostname)
         say "Maintenance mode #{on_or_off} for #{hostname}"
@@ -348,8 +347,6 @@ module Subspace
         EOS
       end
 
-      # ---------------------------------------------------------- terraform
-
       def open_instance_ssh!
         config.allow_instance_ssh = true
         apply! instance_ssh_change
@@ -359,8 +356,6 @@ module Subspace
         config.active_instance = slot
         apply!({ address("aws_eip_association.eip_assoc") => %w[create update delete] }, starting: "cutting_over")
       end
-
-      # ---------------------------------------------------------- capistrano
 
       def write_capistrano_stage!
         File.write capistrano_stage_path, stage_header + stage_for_new_host
@@ -381,142 +376,6 @@ module Subspace
 
         address = inventory.hosts.fetch(state["to_hostname"]).vars["ansible_host"]
         base_stage.gsub(server_line) { "#{$1}#{address}" }
-      end
-
-      # ------------------------------------------------------------- output
-
-      def slot_summary
-        return [] unless state["to_slot"]
-
-        ["Slots:     #{state["from_slot"]} (#{state["from_ami"]}) => #{state["to_slot"]} (#{state["to_ami"]})"]
-      end
-
-      def next_step_for(phase)
-        case phase
-        when "initialized" then "subspace upgrade #{env} --launch"
-        when "launching"
-          <<~EOS
-            A previous --launch did not finish.  #{state["to_hostname"]} (slot #{state["to_slot"]}) may or may not exist yet.
-
-              subspace upgrade #{env} --launch   # finish creating #{state["to_hostname"]}
-              subspace upgrade #{env} --abort    # or back out: destroy #{state["to_hostname"]}
-
-            #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "launched"
-          <<~EOS
-            #{state["to_hostname"]} is running (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}) but not provisioned yet.
-
-              1. Commit the config diff
-              2. Create a reusable, tagged tailscale auth key (1-day expiry) and set tailscale_auth_key
-                 in the #{env} vault, so --provision can join #{state["to_hostname"]} to the tailnet
-              3. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
-
-            #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "prepared"
-          return <<~EOS if state["window_open"]
-            A previous --copy-db did not finish.  #{state["from_hostname"]} may have puma, the workers
-            and cron stopped, it is showing the maintenance page, and #{state["to_hostname"]} may hold
-            part of the copy.
-
-              subspace upgrade #{env} --copy-db   # copy again, overwriting #{state["to_hostname"]}'s database
-              subspace upgrade #{env} --abort     # or back out: destroy #{state["to_hostname"]},
-                                                  # restart #{state["from_hostname"]}
-          EOS
-
-          <<~EOS
-            #{state["to_hostname"]} is provisioned at #{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")} (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}).
-
-              1. bundle exec cap #{env}_upgrade deploy
-              2. Verify the app: ssh in, check the logs, and browse https://<address>/ (expect a
-                 certificate warning), or map your domain to it in /etc/hosts for a faithful test
-              3. subspace upgrade #{env} --copy-db
-
-            #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "copied"
-          <<~EOS
-            #{state["from_hostname"]}'s database is now on #{state["to_hostname"]}, which is running the
-            real data on its own address.  #{state["from_hostname"]} has puma, the workers and cron
-            stopped and is showing the maintenance page, so nothing is writing to either database.
-            #{redis_drain_note([state["from_hostname"]]) if runs_redis?}
-              1. Verify #{state["to_hostname"]} against the real data: https://#{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")}/ (expect a
-                 certificate warning), or map your domain to it in /etc/hosts for a faithful test
-              2. subspace upgrade #{env} --cutover   # move the elastic IP, end the window
-                 subspace upgrade #{env} --abort     # or back out: destroy #{state["to_hostname"]},
-                                                     # restart #{state["from_hostname"]}
-
-            The window is open, so users are seeing the maintenance page until you do one or
-            the other.  Both are still safe: nothing has written to #{state["from_hostname"]} since
-            its app stopped.
-          EOS
-        when "cutting_over"
-          <<~EOS
-            A previous --cutover did not finish.  The elastic IP may already point at
-            #{state["to_hostname"]}, so it may be taking writes and there is no --abort.
-
-              subspace upgrade #{env} --cutover   # finish moving the elastic IP
-          EOS
-        when "cutover"
-          <<~EOS
-            #{state["to_hostname"]} is live on the elastic IP, and #{base_stage_path} now deploys to it.
-            #{state["from_hostname"]} is still running with the data it had at cutover -- leave it
-            up as long as you like.
-
-              subspace upgrade #{env} --finalize    # destroy #{state["from_hostname"]} for good
-          EOS
-        when "finalizing"
-          <<~EOS
-            A previous --finalize did not finish.  #{state["from_hostname"]} may already be destroyed.
-            Its database was dumped to #{state["backup_path"]}.
-
-              subspace upgrade #{env} --finalize   # finish destroying #{state["from_hostname"]}
-          EOS
-        when "aborting"
-          <<~EOS
-            #{state["from_hostname"]} is back in service.  #{state["to_hostname"]} (slot #{state["to_slot"]}) has not been destroyed yet.
-
-              subspace upgrade #{env} --abort   # destroy #{state["to_hostname"]}
-          EOS
-        when "finalized" then "Nothing.  This upgrade is done -- commit the config diff and delete #{State.path_for env}."
-        end
-      end
-
-      def migration_instructions
-        <<~EOS
-          To migrate #{env} (one time, ~5 minutes, no downtime):
-
-            1. Re-vendor the module:
-                 subspace upgrade #{env} --revendor       # copies the module from subspace #{Subspace::VERSION}, keeps a .bak
-            2. Install the vendored module:
-                 terraform init
-            3. In #{config.path} replace
-                 instance_ami = "ami-0abc..."
-                 instance_type = "t3.medium"
-                 instance_hostname = "#{env}-app1"
-                 instance_volume_size = 20
-               with
-                 instances = {
-                   "1" = {
-                     hostname      = "#{env}-app1"
-                     ami           = "ami-0abc..."
-                     instance_type = "t3.medium"
-                     volume_size   = 20
-                   }
-                 }
-                 active_instance = "1"
-            4. Re-export the module's outputs at the root of that same file, so
-               `terraform output` can see them:
-                 output "inventory"          { value = module.#{config.module_name}.inventory }
-                 output "instances"          { value = module.#{config.module_name}.instances }
-                 output "active_instance"    { value = module.#{config.module_name}.active_instance }
-                 output "allow_instance_ssh" { value = module.#{config.module_name}.allow_instance_ssh }
-            5. Move the existing instance into its new state address:
-                 terraform state mv 'module.#{config.module_name}.aws_instance.single' 'module.#{config.module_name}.aws_instance.single["1"]'
-            6. terraform plan   # MUST show "No changes".  If it shows a replacement, stop
-                                # and ask -- do not apply.
-        EOS
       end
     end
   end
