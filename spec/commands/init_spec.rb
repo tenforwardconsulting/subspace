@@ -56,13 +56,14 @@ describe Subspace::Commands::Init do
 
     before do
       allow(subject).to receive(:project_name).and_return "test_project"
+      subject.instance_variable_set :@aws_region, "us-east-1"
       allow(Subspace::Ami).to receive(:latest).and_return "ami-0abc"
     end
 
-    it "looks up the default release under the project's aws profile", :aggregate_failures do
+    it "looks up the default release under the project's aws profile in the chosen region", :aggregate_failures do
       expect(subject.send(:set_latest_ami)).to eq "ami-0abc"
       expect(Subspace::Ami).to have_received(:latest)
-        .with(release: Subspace::Ami::DEFAULT_RELEASE, profile: "subspace-test_project", region: "us-west-2")
+        .with(release: Subspace::Ami::DEFAULT_RELEASE, profile: "subspace-test_project", region: "us-east-1")
     end
   end
 end

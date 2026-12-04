@@ -5,7 +5,7 @@ terraform {
   # backend "s3" {
   #   bucket = "subspace-backend-<%= project_name %>"
   #   key    = "subspace.<%= @env %>.tfstate"
-  #   region = "us-west-2"
+  #   region = "<%= @aws_region %>"
   # }
 
   # Uncomment to use Terraform Cloud
@@ -23,7 +23,7 @@ module workhorse {
   source = "<%= @module_source %>"
   project_name = "<%= project_name %>"
   project_environment = "<%= @env %>"
-  aws_region = "us-west-2"
+  aws_region = "<%= @aws_region %>"
   subspace_public_key = file("../../subspace.pem.pub")
   # zone_id = "ZOJ6811VRVYBT" # 10fw.net
   # subdomain = "<%= project_name.gsub("_", "-") %>"

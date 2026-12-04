@@ -7,7 +7,6 @@ module Subspace
           check_module_variables!
           check_root_outputs!
           check_state_fingerprint!
-          check_instance_ssh!
           check_clean_plan! if clean_plan
         end
 
@@ -24,27 +23,6 @@ module Subspace
           if manifest["template"] != template
             abort "#{module_dir} is a #{manifest["template"]} module, not #{template}."
           end
-
-          check_not_cloned!
-
-          return if Gem::Version.new(manifest["version"].to_s) >= Gem::Version.new(MINIMUM_MODULE_VERSION)
-
-          abort <<~EOS
-            #{module_dir} was vendored by subspace #{manifest["version"]} (needs >= #{MINIMUM_MODULE_VERSION}).
-
-            #{migration_instructions}
-          EOS
-        end
-
-        # Modules cloned by git before subspace bundled them have no checksums to compare
-        def check_not_cloned!
-          return if manifest.nil? || manifest["version"]
-
-          abort <<~EOS
-            #{module_dir} was cloned from #{manifest["repo"]} at #{manifest["ref"]}, so subspace cannot
-            tell whether it has been edited.  Keep what you need elsewhere, delete
-            #{File.join module_dir, ModuleManifest::FILENAME}, then run `subspace upgrade #{env} --revendor`.
-          EOS
         end
 
         # A manifest can lie about a locally edited module, so check the source itself
@@ -122,16 +100,10 @@ module Subspace
           EOS
         end
 
-        def check_instance_ssh!
-          return unless config.allow_instance_ssh
-          return if instance_ssh_phase?
+        def check_ubuntu_release!
+          return if options.ami || options.ubuntu_release
 
-          abort <<~EOS
-            allow_instance_ssh is true in #{config.path}, which means the instances in #{env}
-            can still ssh to each other.  It should only be open from --launch until --finalize.
-
-            Close it:  subspace upgrade #{env} --close-instance-ssh
-          EOS
+          abort "Name the ubuntu release to build the new #{template} servers from, e.g. --ubuntu-release #{Subspace::Ami::DEFAULT_RELEASE}, or give --ami."
         end
 
         # EC2 only installs the key pair at launch, so a mismatch leaves the new server
@@ -173,7 +145,7 @@ module Subspace
         # survive the elastic IP moving to another server.
         def check_tailscale!
           playbook_path = "config/subspace/#{env}.yml"
-          unless File.read(playbook_path).match?(/^\s*-\s*tailscale\s*$/)
+          unless File.read(playbook_path).match?(/^\s*-\s*(role:\s*)?tailscale\s*$/)
             abort "#{playbook_path} does not include the tailscale role.  `subspace upgrade` needs every server on the tailnet."
           end
 

@@ -444,6 +444,15 @@ describe Subspace::Upgrade::Oxenwagen do
       end
     end
 
+    context "without --ami or --ubuntu-release" do
+      let(:options) { double ami: nil, ubuntu_release: nil }
+
+      it "refuses before recording anything", :aggregate_failures do
+        expect { subject.launch }.to raise_error SystemExit, /--ubuntu-release/
+        expect(reread_state).not_to have_key "web_slots"
+      end
+    end
+
     context "when a previous launch did not finish" do
       let(:web_tf) { old_web_tf + new_web_tf }
       let(:worker_tf) { old_worker_tf + new_worker_tf }
@@ -661,6 +670,26 @@ describe Subspace::Upgrade::Oxenwagen do
 
       expect { subject.cutover }.to raise_error SystemExit, /same release/
       expect(subject).not_to have_received :apply!
+    end
+
+    it "holds each new web server to how an old one answers", :aggregate_failures do
+      subject.cutover
+
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_verify_web", %w[production-web3 production-web1],
+          upgrade_host: "production-web3", from_host: "production-web1")
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_verify_web", %w[production-web4 production-web1],
+          upgrade_host: "production-web4", from_host: "production-web1")
+    end
+
+    it "aborts before touching the load balancer when a new web server answers differently", :aggregate_failures do
+      allow(subject).to receive(:playbook).with("upgrade_verify_web", %w[production-web4 production-web1], any_args)
+        .and_return false
+
+      expect { subject.cutover }.to raise_error SystemExit, /upgrade_verify_web failed on production-web4/
+      expect(subject).not_to have_received :apply!
+      expect(reread_phase).to eq "prepared"
     end
 
     it "verifies the new workers with the worker playbook, not the web one", :aggregate_failures do
@@ -1198,7 +1227,6 @@ describe Subspace::Upgrade::Oxenwagen do
 
     context "when main.tf has been converted" do
       before do
-        allow(subject).to receive(:check_not_cloned!)
         allow(subject).to receive(:locally_modified_files).and_return []
         allow(subject).to receive(:update_gitignore!)
         allow(Subspace::Upgrade::ModuleManifest).to receive(:vendor)

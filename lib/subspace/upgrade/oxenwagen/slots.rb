@@ -6,7 +6,7 @@ module Subspace
 
         def add_next_instances!
           state["to_ami"] = target_ami
-          state["ubuntu_release"] = options.ami ? options.ubuntu_release : ubuntu_release
+          state["ubuntu_release"] = options.ubuntu_release
           %w[web worker].each { |kind| plan_slots! kind }
           state.save
 

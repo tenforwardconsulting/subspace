@@ -199,7 +199,7 @@ describe Subspace::Upgrade::TerraformConfig do
 
   it "raises a useful error on a v1 config with no instances map" do
     File.write @path, %(module workhorse {\n  instance_ami = "ami-0abc"\n}\n)
-    expect { described_class.new(@path).instances }.to raise_error(/vendored by subspace 3\.1\.1 or newer/)
+    expect { described_class.new(@path).instances }.to raise_error(/has no `instances` map/)
   end
 
   describe "#instances" do

@@ -81,12 +81,21 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
   # Ansible hands subspace.pem to ssh with -i, so it is not in the agent being forwarded.
   def with_key_in_agent
     pem = subspace_pem
+    return yield if key_in_agent?(pem)
+
     unless system("ssh-add", "-t", "3600", pem)
       abort "Could not add #{pem} to your ssh agent, which the copy forwards to #{@source}.  Is ssh-agent running?"
     end
-    yield
-  ensure
-    system "ssh-add", "-d", pem
+    begin
+      yield
+    ensure
+      system "ssh-add", "-d", pem
+    end
+  end
+
+  def key_in_agent?(pem)
+    fingerprint = `ssh-keygen -lf #{pem}`.split[1]
+    `ssh-add -l`.lines.any? { |line| line.split[1] == fingerprint }
   end
 
   def with_mitogen_disabled

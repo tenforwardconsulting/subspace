@@ -44,6 +44,7 @@ class Subspace::Cli
       c.option '--terraform', 'Initialize terraform for managing infrastructure'
       c.option '--env STRING', 'Initialize configuration for a new environment'
       c.option '--template [staging|production]', 'Use non-default template for this environment (default=staging)'
+      c.option '--aws-region REGION', 'AWS region to build the environment in (default: us-west-2)'
       c.when_called Subspace::Commands::Init
     end
 
@@ -208,7 +209,7 @@ class Subspace::Cli
         --close-instance-ssh  close the ssh path between the servers that --launch opens (workhorse only)
         EOS
       c.example 'check whether production can be upgraded', 'subspace upgrade production --check'
-      c.example 'build the replacement server', 'subspace upgrade production --launch'
+      c.example 'build the replacement server', 'subspace upgrade production --launch --ubuntu-release resolute'
       c.option '--check', 'Verify this environment is upgradeable and stop'
       c.option '--revendor', 'Re-vendor the terraform module and print the migration steps'
       c.option '--migrate', 'Convert an existing oxenwagen environment to instance slots'
@@ -221,7 +222,7 @@ class Subspace::Cli
       c.option '--finalize', 'Destroy the old server(s)'
       c.option '--abort', 'Destroy the new server(s) (only before a cutover)'
       c.option '--close-instance-ssh', 'Close the temporary ssh path between the servers (workhorse only)'
-      c.option '--ubuntu-release RELEASE', "Ubuntu release to build the new server from (default: #{Subspace::Ami::DEFAULT_RELEASE})"
+      c.option '--ubuntu-release RELEASE', 'Ubuntu release to build the new server(s) from, e.g. resolute (required by --launch unless --ami is given)'
       c.option '--ami AMI', 'Use this AMI instead of looking one up'
       c.when_called Subspace::Commands::Upgrade
     end

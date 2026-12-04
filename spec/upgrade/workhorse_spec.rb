@@ -325,10 +325,10 @@ describe Subspace::Upgrade::Workhorse do
       context "or --ubuntu-release" do
         let(:options) { double ami: nil, ubuntu_release: nil }
 
-        it "records the default release" do
-          subject.launch
-
-          expect(Subspace::Upgrade::State.read("production")["ubuntu_release"]).to eq Subspace::Ami::DEFAULT_RELEASE
+        it "refuses before recording anything", :aggregate_failures do
+          expect { subject.launch }.to raise_error SystemExit, /--ubuntu-release/
+          expect(Subspace::Upgrade::State.read("production")["to_slot"]).to be_nil
+          expect(subject).not_to have_received :apply!
         end
       end
     end
@@ -697,6 +697,7 @@ describe Subspace::Upgrade::Workhorse do
       end.save
       allow(subject).to receive(:ask).and_return "production"
       allow(subject).to receive(:start_application!)
+      allow(subject).to receive(:assert_not_in_maintenance_mode!)
       allow(subject).to receive(:remove_host!)
       allow(subject).to receive(:apply!)
     end
@@ -707,6 +708,7 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject).to have_received(:check!).with(clean_plan: false)
       expect(subject).to have_received(:start_application!).with("production-app1")
       expect(subject).to have_received(:maintenance_mode!).with(:off, "production-app1")
+      expect(subject).to have_received(:assert_not_in_maintenance_mode!).with("production-app1")
       expect(subject).to have_received(:apply!)
       expect(Subspace::Upgrade::State).not_to be_exist "production"
     end
@@ -719,6 +721,16 @@ describe Subspace::Upgrade::Workhorse do
         "module.workhorse.aws_security_group.single" => ["update"]
       }, starting: "aborting")
       expect(subject.config.allow_instance_ssh).to eq false
+    end
+
+    context "when the old server does not come back" do
+      before { allow(subject).to receive(:assert_not_in_maintenance_mode!) { abort "production-app1 is serving traffic but did not pass its post-cutover check." } }
+
+      it "keeps the new server and leaves the window open for a retry", :aggregate_failures do
+        expect { subject.abort_upgrade }.to raise_error SystemExit
+        expect(subject).not_to have_received :apply!
+        expect(Subspace::Upgrade::State.read("production")["window_open"]).to be true
+      end
     end
 
     context "when the destroy is declined" do
@@ -1014,7 +1026,8 @@ describe Subspace::Upgrade::Workhorse do
 
       state = Subspace::Upgrade::State.read "production"
       expect(subject).to have_received(:playbook)
-        .with("db_dump", "production-app1", upgrade_host: "production-app1", db_dump_dest: File.expand_path(state["backup_path"]))
+        .with("db_dump", "production-app1", upgrade_host: "production-app1", db_dump_dest: File.expand_path(state["backup_path"]),
+          db_dump_key: File.expand_path("config/subspace/subspace.pem"))
       expect(state["backup_path"]).to match %r{\Adb/backups/production-app1-\d{8}T\d{6}Z\.dump\z}
       expect(state["backup_bytes"]).to eq dump.bytesize
       expect(state["backup_sha256"]).to eq Digest::SHA256.hexdigest(dump)
@@ -1153,6 +1166,13 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject).to have_received(:record_site_response!).ordered
       expect(subject).to have_received(:check_db_copy!).ordered
       expect(subject).to have_received(:maintenance_mode!).with(:on, "production-app1").ordered
+    end
+
+    it "checks the copy, which reports the database size, before asking to open the window", :aggregate_failures do
+      subject.copy_db
+
+      expect(subject).to have_received(:check_db_copy!).ordered
+      expect(subject).to have_received(:ask).ordered
     end
 
     context "when the source cannot ssh to the destination" do
