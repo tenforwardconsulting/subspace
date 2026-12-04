@@ -26,7 +26,7 @@ describe Subspace::Upgrade do
   def vendor(template)
     dir = File.join env_dir, "modules", template
     FileUtils.mkdir_p dir
-    Subspace::Upgrade::ModuleManifest.write dir, template: template, repo: "repo", ref: "v2.0.0"
+    File.write File.join(dir, "module.yml"), YAML.dump("template" => template, "repo" => "repo", "ref" => "v2.0.0")
   end
 
   describe ".strategy_for" do

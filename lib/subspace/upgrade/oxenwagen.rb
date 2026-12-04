@@ -133,8 +133,14 @@ module Subspace
           check!
 
           say "This permanently destroys #{from_hostnames.join ", "}."
-          say "#{env} has been running on #{to_hostnames.join ", "} since --cutover.  The database,"
-          say "the redis cluster and the S3 bucket are shared and are not touched."
+          if runs_redis?
+            say "#{env} has been running on #{to_hostnames.join ", "} since --cutover.  The database"
+            say "and the S3 bucket are shared and are not touched."
+            say redis_drain_note(from_hostnames("worker"))
+          else
+            say "#{env} has been running on #{to_hostnames.join ", "} since --cutover.  The database,"
+            say "the redis cluster and the S3 bucket are shared and are not touched."
+          end
           abort "Aborted." unless ask("Type the environment name to confirm: ").strip == env
 
           %w[web worker].each do |kind|
@@ -164,7 +170,7 @@ module Subspace
 
         detach_new!
         if state.phase == "cutting_over"
-          to_hostnames("worker").each { |hostname| mask_cron! hostname }
+          to_hostnames("worker").each { |hostname| mask_cron_or_warn! hostname }
           from_hostnames("worker").each { |hostname| start_application! hostname }
         end
 
@@ -348,6 +354,13 @@ module Subspace
         to_hostnames("worker").each { |hostname| unmask_cron! hostname }
       end
 
+      # An unreachable new worker must not block the abort; the destroy apply stops its cron.
+      def mask_cron_or_warn!(hostname)
+        return if playbook "upgrade_mask_cron", hostname, upgrade_host: hostname
+
+        say "Could not mask cron on #{hostname}, so cron may run on both worker sets until it is destroyed."
+      end
+
       def attach!
         attached = config.list_argument "lb_instances"
         done = (to_slots("web") - attached).empty?
@@ -475,21 +488,11 @@ module Subspace
         abort "upgrade_verify_worker failed on #{to_hostname}."
       end
 
-      def mask_cron!(hostname)
-        say "Masking cron on #{hostname} until --cutover, so it does not run beside #{from_hostnames("worker").join ", "}"
-        playbook_or_abort "upgrade_mask_cron", hostname
-      end
-
-      def unmask_cron!(hostname)
-        say "Unmasking cron on #{hostname}"
-        playbook_or_abort "upgrade_unmask_cron", hostname
-      end
-
       def check_same_release!
-        hosts = from_hostnames("web") + to_hostnames("web")
+        hosts = from_hostnames("web") + to_hostnames("web") + to_hostnames("worker")
         return if playbook "upgrade_release", hosts, upgrade_hosts: hosts.join(",")
 
-        abort "The web servers are not all on the same release, so assets would 404 during the overlap."
+        abort "The servers are not all on the same release, so assets would 404 during the overlap."
       end
 
       # ---------------------------------------------------------- capistrano
@@ -605,9 +608,11 @@ module Subspace
         when "launched"
           <<~EOS
             The new servers are running but not provisioned yet and are out of the load balancer.
-
+            #{redis_address_note if runs_redis?}
               1. Commit the config diff
-              2. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
+              2. Create a reusable, tagged tailscale auth key (1-day expiry) and set tailscale_auth_key
+                 in the #{env} vault, so --provision can join the new servers to the tailnet
+              3. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
 
             The old set is still serving all traffic.  Nothing is at risk yet.
           EOS
@@ -616,17 +621,14 @@ module Subspace
             The new servers are provisioned at their tailscale addresses:
               #{to_hostnames.map { |name| "#{name} #{inventory.hosts[name]&.vars&.dig("ansible_host")}" }.join("\n  ")}
 
-              1. Join them to the tailnet if --provision could not: create a reusable, tagged tailscale auth key
-                 (1-day expiry), set tailscale_auth_key in the #{env} vault, then for each host:
-                 subspace provision #{env} --tags=tailscale_reauth --limit <hostname>
-              2. Compare #{capistrano_stage_path} with #{base_stage_path} line by line and move any
+              1. Compare #{capistrano_stage_path} with #{base_stage_path} line by line and move any
                  dropped comments or options across by hand (--cutover copies it over #{base_stage_path})
-              3. bundle exec cap #{env}_upgrade deploy
-              4. Deploy the same commit to the base stage so every web server matches:
+              2. bundle exec cap #{env}_upgrade deploy
+              3. Deploy the same commit to the base stage so every web server matches:
                  bundle exec cap #{env} deploy
-              5. Verify each new web server over the tailnet: http://<tailscale ip>/ (or map the domain
+              4. Verify each new web server over the tailnet: http://<tailscale ip>/ (or map the domain
                  to it in /etc/hosts for a faithful test -- there is no https on the instance)
-              6. subspace upgrade #{env} --cutover
+              5. subspace upgrade #{env} --cutover
 
             The old set is still serving all traffic.  Nothing is at risk yet.
           EOS
@@ -644,7 +646,7 @@ module Subspace
             The new set is serving through the load balancer and #{base_stage_path} now deploys to it.
             The old servers are still running but out of the load balancer and their background work
             is stopped.
-
+            #{redis_drain_note(from_hostnames("worker")) if runs_redis?}
               subspace upgrade #{env} --finalize    # destroy the old servers for good
           EOS
         when "finalizing"
@@ -661,6 +663,22 @@ module Subspace
           EOS
         when "finalized" then "Nothing.  This upgrade is done -- commit the config diff and delete #{State.path_for env}."
         end
+      end
+
+      def redis_address_note
+        output = terraform.output "worker_instances"
+        moves = slots_for("worker").map do |from_slot, slot|
+          "#{output.fetch(from_slot).fetch("private_ip")} (#{slot["from_hostname"]}) => " \
+            "#{output.fetch(slot["to_slot"]).fetch("private_ip")} (#{slot["to_hostname"]})"
+        end
+
+        <<~EOS
+
+          #{env} runs redis on its workers, so the new set's redis is on a new address.  Before
+          --provision, replace the old worker's private IP wherever #{env} names it (redis_bind,
+          REDIS_URL, cable.yml):
+            #{moves.join "\n  "}
+        EOS
       end
 
       def migration_instructions

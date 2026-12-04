@@ -74,7 +74,7 @@ describe Subspace::Upgrade::ModuleManifest do
 
     context "with a manifest from a git clone" do
       before do
-        described_class.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
+        File.write File.join(module_dir, described_class::FILENAME), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
       end
 
       it "lists every file" do

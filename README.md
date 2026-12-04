@@ -191,9 +191,8 @@ locally - a dump nobody has restored isn't a backup.
     subspace upgrade <env> --revendor         # only if --check says the terraform module is too old
     subspace upgrade <env> --init             # record the start of an upgrade
     subspace upgrade <env> --launch           # build the new server in terraform
-    subspace upgrade <env> --provision        # bootstrap/provision it, re-run until it succeeds
-                                              # connect to tailscale after a fresh tailscale_auth_key is in the vault
-    subspace provision <env> --tags=tailscale_reauth --limit <new host>
+                                              # put a fresh tailscale_auth_key in the vault
+    subspace upgrade <env> --provision        # bootstrap/provision it and join the tailnet, re-run until it succeeds
     bundle exec cap <env>_upgrade deploy      # deploy then verify it by hand
     subspace upgrade <env> --copy-db          # maintenance window opens: copy the db across
                                               # then verify the new server on its own IP
@@ -211,6 +210,15 @@ copies anything, so your app needs a `public/maintenance.html` deployed.
 The copy runs straight from the old server to the new one using your forwarded ssh agent,
 so `--copy-db` adds `subspace.pem` to it for the duration and checks that path works before
 the window opens.
+
+Only the database and the Let's Encrypt certificates move. `--check` and `--init` refuse to
+start while the old server's `shared/` holds files beyond what subspace provisions and a
+deploy rebuilds (logs, tmp, bundle, compiled assets, `database.yml`, `application.yml`,
+puma config, db backups), since `--finalize` destroys them with the server. Move uploads
+to S3 first.
+
+Redis is not copied either. Jobs still queued, scheduled or retrying in the old server's
+redis when its workers stop are lost at `--finalize`, so check it is empty first.
 
 The elastic IP is never replaced, so the cutover moves no DNS. `--provision` copies the
 Let's Encrypt certificates from the old server before provisioning the new one, so it
@@ -246,9 +254,8 @@ Once the config is migrated, the upgrade sequence is:
     subspace upgrade <env> --check             # is this environment upgradeable?
     subspace upgrade <env> --init              # record the start of an upgrade
     subspace upgrade <env> --launch            # build the new server set in terraform
-    subspace upgrade <env> --provision         # bootstrap/provision them, re-run until it succeeds
-                                               # connect to tailscale after a fresh tailscale_auth_key is in the vault
-    subspace provision <env> --tags=tailscale_reauth --limit <new host>
+                                               # put a fresh tailscale_auth_key in the vault
+    subspace upgrade <env> --provision         # bootstrap/provision them and join the tailnet, re-run until it succeeds
     bundle exec cap <env>_upgrade deploy       # deploy then verify it by hand
     bundle exec cap <env> deploy               # deploy the same commit to the base stage
                                                # verify over the tailnet
@@ -278,20 +285,25 @@ lock themselves but cron entries do not.
 The RDS instance, ElastiCache cluster, S3 bucket, IAM user, ACM certificate, load
 balancer itself and the VPC are never in any phase's plan.
 
+If the workers run the redis role instead of using ElastiCache, the new workers' redis
+starts empty on a new private IP. `--launch` prints the old and new addresses: replace
+the old one wherever the app names it (`redis_bind`, `REDIS_URL`, `cable.yml`) before
+`--provision`. Jobs left in the old workers' redis are lost at `--finalize`.
+
 ### `subspace db_copy --from <host> --to <host>`
 
 Copies a postgres database between two servers, streaming `pg_dump | pg_restore`
 directly between them over their private network using your forwarded ssh agent, so no
 server-to-server credential is ever created and the bytes don't go through your uplink.
-For workhorse, the two hosts must be able to reach each other with `allow_instance_ssh = true`
-applied; `subspace upgrade <env> --copy-db` opens that path for the duration of the copy.
-Oxenwagen has no such setting; the security group already permits traffic between web and
-worker servers.
+It works only on workhorse environments, whose servers run postgres. The two hosts must be
+able to reach each other with `allow_instance_ssh = true` applied; `subspace upgrade <env>
+--copy-db` opens that path for the duration of the copy.
 
 It refuses to copy from a host that is still serving traffic, or onto a database that
 already holds data, unless you pass `--force`. It prints both servers' `SELECT
 version()` before starting so a major postgres version jump is visible beforehand, and
-row counts for the largest tables afterwards as a completeness check.
+each table's last id (or row count, for tables without an id) on both servers
+afterwards as a completeness check.
 
 ### `subspace secrets <environment> [--edit] [--create]`
 

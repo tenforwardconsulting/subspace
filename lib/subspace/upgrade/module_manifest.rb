@@ -17,12 +17,6 @@ module Subspace
           YAML.dump("template" => template, "version" => Subspace::VERSION, "checksums" => checksums(module_dir))
       end
 
-      # Modules not bundled with the gem yet are cloned, so they are versioned by git ref
-      def self.write(module_dir, template:, repo:, ref:)
-        File.write File.join(module_dir, FILENAME),
-          YAML.dump("template" => template, "repo" => repo, "ref" => ref)
-      end
-
       def self.read(module_dir)
         path = File.join module_dir, FILENAME
         YAML.load_file(path) if File.exist? path

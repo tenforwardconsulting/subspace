@@ -59,7 +59,7 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
   def env
     @env ||= begin
       groups = inventory.hosts.fetch(@destination).group_list
-      groups.find { |group| Dir.exist? File.join("config/subspace/terraform", group) } ||
+      groups.find { |group| Dir.exist? Subspace::Upgrade::Terraform.dir_for(group) } ||
         abort("Could not tell which terraform environment #{@destination} belongs to (groups: #{groups.join ", "}).")
     end
   end
@@ -80,7 +80,7 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
 
   # Ansible hands subspace.pem to ssh with -i, so it is not in the agent being forwarded.
   def with_key_in_agent
-    pem = "config/subspace/subspace.pem"
+    pem = subspace_pem
     unless system("ssh-add", "-t", "3600", pem)
       abort "Could not add #{pem} to your ssh agent, which the copy forwards to #{@source}.  Is ssh-agent running?"
     end

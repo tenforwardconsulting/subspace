@@ -89,6 +89,10 @@ module Subspace
       def inventory
         @inventory ||= Subspace::Inventory.read("config/subspace/inventory.yml")
       end
+
+      def subspace_pem
+        "config/subspace/subspace.pem"
+      end
     end
   end
 end
