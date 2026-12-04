@@ -77,6 +77,7 @@ describe Subspace::Upgrade::Oxenwagen do
   let(:web_tf) { old_web_tf + new_web_tf }
   let(:worker_tf) { old_worker_tf + new_worker_tf }
   let(:lb_instances) { %w[1 2] }
+  let(:ssh_cidr_blocks) { nil }
 
   let(:main_tf) do
     <<~HCL
@@ -91,6 +92,7 @@ describe Subspace::Upgrade::Oxenwagen do
       #{worker_tf}
         }
         lb_instances = #{lb_instances.inspect}
+        #{"ssh_cidr_blocks = #{ssh_cidr_blocks.inspect}" if ssh_cidr_blocks}
       }
 
       output "inventory" {
@@ -315,6 +317,7 @@ describe Subspace::Upgrade::Oxenwagen do
         %(module.oxenwagen.aws_eip.worker["2"]) => ["create"],
         %(module.oxenwagen.aws_eip_association.worker_eip_assoc["2"]) => ["create"],
         %(module.oxenwagen.aws_route53_record.worker["2"]) => ["create"],
+        "module.oxenwagen.aws_security_group.production-internal" => ["update"],
       }
     end
 
@@ -352,6 +355,14 @@ describe Subspace::Upgrade::Oxenwagen do
       allow(subject).to receive(:check_subspace_key!)
       allow(subject).to receive(:assert_clean_git_tree!)
       allow(subject).to receive(:apply!)
+    end
+
+    it "checks the git tree and subspace key before the terraform checks" do
+      expect(subject).to receive(:assert_clean_git_tree!).ordered
+      expect(subject).to receive(:check_subspace_key!).ordered
+      expect(subject).to receive(:check!).ordered
+
+      subject.launch
     end
 
     it "adds a new slot for every web and worker server", :aggregate_failures do
@@ -426,6 +437,40 @@ describe Subspace::Upgrade::Oxenwagen do
         .to eq %w[production-web3 production-web4 production-worker2]
     end
 
+    context "when main.tf limits ssh to listed addresses" do
+      let(:ssh_cidr_blocks) { ["198.51.100.1/32"] }
+
+      before { allow(Net::HTTP).to receive(:get).and_return "203.0.113.9\n" }
+
+      it "lets the operator's address ssh in until the new servers join the tailnet", :aggregate_failures do
+        subject.launch
+
+        expect(subject.config.list_argument("ssh_cidr_blocks")).to eq ["198.51.100.1/32", "203.0.113.9/32"]
+        expect(reread_state["operator_ssh_cidr"]).to eq "203.0.113.9/32"
+      end
+
+      context "when the operator's address is already listed" do
+        let(:ssh_cidr_blocks) { ["203.0.113.9/32"] }
+
+        it "leaves the list alone", :aggregate_failures do
+          subject.launch
+
+          expect(subject.config.list_argument("ssh_cidr_blocks")).to eq ["203.0.113.9/32"]
+          expect(reread_state).not_to have_key "operator_ssh_cidr"
+        end
+      end
+    end
+
+    context "when main.tf does not set ssh_cidr_blocks" do
+      it "does not look up the operator's address" do
+        allow(Net::HTTP).to receive(:get)
+
+        subject.launch
+
+        expect(Net::HTTP).not_to have_received(:get)
+      end
+    end
+
     context "when a previous upgrade was never finalized" do
       let(:lb_instances) { %w[1] }
 
@@ -496,6 +541,44 @@ describe Subspace::Upgrade::Oxenwagen do
       allow(Subspace::Commands::Bootstrap).to receive(:new)
       allow(subject).to receive(:provision!)
       allow(subject).to receive(:join_tailnet!)
+      allow(subject).to receive(:with_key_in_agent).and_yield
+    end
+
+    it "provisions and joins the tailnet with subspace.pem in the ssh agent", :aggregate_failures do
+      in_agent = false
+      allow(subject).to receive(:with_key_in_agent) { |&block| in_agent = true; block.call; in_agent = false }
+      allow(subject).to receive(:provision!) { expect(in_agent).to be true }
+      allow(subject).to receive(:join_tailnet!) { expect(in_agent).to be true }
+
+      subject.provision
+
+      expect(subject).to have_received(:join_tailnet!).exactly(3).times
+    end
+
+    it "leaves the security group alone when launch opened nothing" do
+      allow(subject).to receive(:apply!)
+
+      subject.provision
+
+      expect(subject).not_to have_received(:apply!)
+    end
+
+    context "when --launch let the operator's address ssh in" do
+      let(:ssh_cidr_blocks) { ["198.51.100.1/32", "203.0.113.9/32"] }
+      let(:upgrade) { { "template" => "oxenwagen", "phase" => phase, "operator_ssh_cidr" => "203.0.113.9/32" }.merge(recorded_slots, lb_record) }
+
+      before { allow(subject).to receive(:apply!) }
+
+      it "takes it back out once the new servers are on the tailnet", :aggregate_failures do
+        expect(subject).to receive(:join_tailnet!).exactly(3).times.ordered
+        expect(subject).to receive(:apply!)
+          .with({ "module.oxenwagen.aws_security_group.production-internal" => ["update"] }).ordered
+
+        subject.provision
+
+        expect(subject.config.list_argument("ssh_cidr_blocks")).to eq ["198.51.100.1/32"]
+        expect(reread_state).not_to have_key "operator_ssh_cidr"
+      end
     end
 
     it "masks cron on the new workers only", :aggregate_failures do
@@ -668,7 +751,7 @@ describe Subspace::Upgrade::Oxenwagen do
     it "aborts when the web servers are on different releases", :aggregate_failures do
       allow(subject).to receive(:playbook).with("upgrade_release", any_args).and_return false
 
-      expect { subject.cutover }.to raise_error SystemExit, /same release/
+      expect { subject.cutover }.to raise_error SystemExit, /same release.*cap production deploy and bundle exec cap production_upgrade deploy/
       expect(subject).not_to have_received :apply!
     end
 
@@ -818,6 +901,18 @@ describe Subspace::Upgrade::Oxenwagen do
       expect(subject.send(:next_step_for, "cutover")).not_to include "Redis is not copied"
     end
 
+    it "deploys only the upgrade stage when prepared", :aggregate_failures do
+      expect(subject.send(:next_step_for, "prepared")).to include "cap production_upgrade deploy"
+      expect(subject.send(:next_step_for, "prepared")).not_to include "cap production deploy"
+    end
+
+    it "lists an ssh tunnel for each new web server when prepared" do
+      expect(subject.send(:next_step_for, "prepared")).to include(
+        "ssh -N -L 8080:localhost:80 ubuntu@100.64.0.3\n" \
+        "       ssh -N -L 8080:localhost:80 ubuntu@100.64.0.4\n"
+      )
+    end
+
     context "when the workers run redis" do
       let(:worker_roles) { "      - redis\n      - sidekiq\n" }
 
@@ -833,8 +928,53 @@ describe Subspace::Upgrade::Oxenwagen do
     end
   end
 
-  describe "#finalize" do
+  describe "#stop" do
     let(:phase) { "cutover" }
+    let(:lb_instances) { %w[3 4] }
+
+    before do
+      Subspace::Upgrade::State.create("production", upgrade).save
+      allow(Subspace::Ec2).to receive(:stop_instances)
+    end
+
+    it "stops every old server and records stopped", :aggregate_failures do
+      subject.stop
+
+      expect(Subspace::Ec2).to have_received(:stop_instances)
+        .with(%w[i-0web1 i-0web2 i-0worker1], profile: a_string_starting_with("subspace-"), region: "us-west-2")
+      expect(reread_phase).to eq "stopped"
+    end
+
+    it "names each old server and its instance id before asking", :aggregate_failures do
+      subject.stop
+
+      expect(subject).to have_received(:say).with("  production-web1  i-0web1").ordered
+      expect(subject).to have_received(:say).with("  production-web2  i-0web2").ordered
+      expect(subject).to have_received(:say).with("  production-worker1  i-0worker1").ordered
+      expect(subject).to have_received(:ask).with("Continue? [no] ").ordered
+    end
+
+    context "when the operator does not confirm" do
+      before { allow(subject).to receive(:ask).and_return "" }
+
+      it "stops nothing", :aggregate_failures do
+        expect { subject.stop }.to raise_error SystemExit, /Aborted/
+        expect(Subspace::Ec2).not_to have_received :stop_instances
+        expect(reread_phase).to eq "cutover"
+      end
+    end
+
+    context "before the cutover" do
+      let(:phase) { "prepared" }
+
+      it "refuses" do
+        expect { subject.stop }.to raise_error SystemExit, /requires cutover/
+      end
+    end
+  end
+
+  describe "#finalize" do
+    let(:phase) { "stopped" }
     let(:lb_instances) { %w[3 4] }
 
     let(:old_slot_deletes) do
@@ -928,11 +1068,11 @@ describe Subspace::Upgrade::Oxenwagen do
       end
     end
 
-    context "when the upgrade has not cut over" do
-      let(:phase) { "prepared" }
+    context "when the old servers have not been stopped" do
+      let(:phase) { "cutover" }
 
-      it "will not finalize before cutover" do
-        expect { subject.finalize }.to raise_error SystemExit, /requires cutover/
+      it "will not finalize before --stop" do
+        expect { subject.finalize }.to raise_error SystemExit, /requires stopped/
       end
     end
   end
@@ -962,6 +1102,7 @@ describe Subspace::Upgrade::Oxenwagen do
         %(module.oxenwagen.aws_eip.worker["2"]) => ["delete"],
         %(module.oxenwagen.aws_eip_association.worker_eip_assoc["2"]) => ["delete"],
         %(module.oxenwagen.aws_route53_record.worker["2"]) => ["delete"],
+        "module.oxenwagen.aws_security_group.production-internal" => ["update"],
       }
     end
 
@@ -980,6 +1121,17 @@ describe Subspace::Upgrade::Oxenwagen do
       expect(subject).to have_received(:apply!).with(new_slot_deletes, starting: "aborting")
       expect(subject.config.instances("web_instances").keys).to eq %w[1 2]
       expect(subject.config.instances("worker_instances").keys).to eq %w[1]
+    end
+
+    context "when --launch let the operator's address ssh in" do
+      let(:ssh_cidr_blocks) { ["198.51.100.1/32", "203.0.113.9/32"] }
+      let(:upgrade) { { "template" => "oxenwagen", "phase" => phase, "operator_ssh_cidr" => "203.0.113.9/32" }.merge(recorded_slots, lb_record) }
+
+      it "takes it back out with the new slots" do
+        subject.abort_upgrade
+
+        expect(subject.config.list_argument("ssh_cidr_blocks")).to eq ["198.51.100.1/32"]
+      end
     end
 
     it "checks without requiring a clean plan" do

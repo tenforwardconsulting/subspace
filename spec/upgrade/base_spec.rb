@@ -443,6 +443,34 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when the pem has a passphrase" do
+      let(:authorized) { File.read "#{pem}.pub" }
+
+      before { system "ssh-keygen", "-q", "-p", "-P", "", "-N", "secret", "-f", pem, exception: true }
+
+      # Without -P, ssh-keygen asks for the passphrase on the terminal, so stub that run.
+      before do
+        allow(Open3).to receive(:capture3).and_call_original
+        allow(Open3).to receive(:capture3).with("ssh-keygen", "-y", "-f", pem).and_return prompted
+      end
+
+      context "and the user enters it" do
+        let(:prompted) { [authorized, "", instance_double(Process::Status, success?: true)] }
+
+        it "lets ssh-keygen ask for it" do
+          expect { subject.send :check_subspace_key! }.not_to raise_error
+        end
+      end
+
+      context "and the user gets it wrong" do
+        let(:prompted) { ["", "incorrect passphrase supplied to decrypt private key\n", instance_double(Process::Status, success?: false)] }
+
+        it "aborts with ssh-keygen's reason" do
+          expect { subject.send :check_subspace_key! }.to raise_error SystemExit, /Could not read a public key from #{pem}: incorrect passphrase/
+        end
+      end
+    end
+
     context "when state has no key pair" do
       let(:authorized) { nil }
 

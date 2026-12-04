@@ -17,5 +17,14 @@ module Subspace
 
       (quota || 5).to_f.to_i - in_use.to_i
     end
+
+    def self.stop_instances(instance_ids, profile:, region:)
+      AwsCli.run("ec2", "stop-instances", "--instance-ids", *instance_ids, profile: profile, region: region) do |stderr|
+        "aws ec2 stop-instances failed in profile #{profile}:\n#{stderr}"
+      end
+      AwsCli.run("ec2", "wait", "instance-stopped", "--instance-ids", *instance_ids, profile: profile, region: region) do |stderr|
+        "aws ec2 wait instance-stopped failed in profile #{profile}:\n#{stderr}"
+      end
+    end
   end
 end

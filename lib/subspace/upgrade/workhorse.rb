@@ -29,14 +29,19 @@ module Subspace
         abort "#{template} environments migrate by hand.\n\n#{migration_instructions}"
       end
 
+      def stop
+        abort "#{template} upgrades go straight from --cutover to --finalize, which dumps the old server's database first."
+      end
+
       def launch
         state.require_phase! "initialized", "launching"
         if state.phase == "initialized"
           check_ubuntu_release!
-          check!
-          check_subspace_key!
           assert_clean_git_tree!
+          check_subspace_key!
+          check!
           add_next_instance!
+          open_operator_ssh!
           config.allow_instance_ssh = true
         else
           check! clean_plan: false
@@ -56,11 +61,15 @@ module Subspace
         state.require_phase! "launched", "prepared"
         check!
 
-        Subspace::Commands::Bootstrap.new [state["to_hostname"]], options
-        copy_letsencrypt!
-        provision! state["to_hostname"]
-        mask_cron! state["to_hostname"]
-        join_tailnet! state["to_hostname"]
+        # A new server's ubuntu user accepts only subspace.pem until it is on the tailnet.
+        with_key_in_agent do
+          Subspace::Commands::Bootstrap.new [state["to_hostname"]], options
+          copy_letsencrypt!
+          provision! state["to_hostname"]
+          mask_cron! state["to_hostname"]
+          join_tailnet! state["to_hostname"]
+        end
+        close_operator_ssh!
         write_capistrano_stage!
 
         state.advance! "prepared"
@@ -155,6 +164,7 @@ module Subspace
 
         config.remove_instance state["to_slot"] if config.instances.key? state["to_slot"]
         config.allow_instance_ssh = false
+        remove_operator_ssh_cidr
         apply!(instance_ssh_change.merge(address(%(aws_instance.single["#{state["to_slot"]}"])) => ["delete"]),
           starting: "aborting")
 
@@ -242,6 +252,10 @@ module Subspace
       # The module toggles a self-referencing ingress rule on the server group in place.
       def instance_ssh_change
         { address("aws_security_group.single") => ["update"] }
+      end
+
+      def operator_ssh_change
+        instance_ssh_change
       end
 
       def from_hostname

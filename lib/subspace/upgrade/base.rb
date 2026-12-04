@@ -1,4 +1,5 @@
 require 'ipaddr'
+require 'net/http'
 require 'subspace/upgrade/base/checks'
 module Subspace
   module Upgrade
@@ -19,6 +20,7 @@ module Subspace
         provision: :provision,
         copy_db: :copy_db,
         cutover: :cutover,
+        stop: :stop,
         finalize: :finalize,
         abort: :abort_upgrade,
         close_instance_ssh: :close_instance_ssh,
@@ -197,6 +199,34 @@ module Subspace
         unless ansible_playbook("#{env}.yml", "--limit", hosts)
           abort "Provisioning #{hosts} failed."
         end
+      end
+
+      # New servers are reached at their public IPs until they join the tailnet, so --launch
+      # lets the operator's address ssh in and --provision takes it back out once they have.
+      def open_operator_ssh!
+        return unless config.has_argument? "ssh_cidr_blocks"
+
+        cidr = "#{Net::HTTP.get(URI("https://checkip.amazonaws.com")).strip}/32"
+        blocks = config.list_argument "ssh_cidr_blocks"
+        return if blocks.include? cidr
+
+        config.set_list_argument "ssh_cidr_blocks", blocks + [cidr]
+        state["operator_ssh_cidr"] = cidr
+        state.save
+      end
+
+      def close_operator_ssh!
+        return unless state["operator_ssh_cidr"]
+
+        remove_operator_ssh_cidr
+        apply! operator_ssh_change
+        state.data.delete "operator_ssh_cidr"
+        state.save
+      end
+
+      def remove_operator_ssh_cidr
+        cidr = state["operator_ssh_cidr"] or return
+        config.set_list_argument "ssh_cidr_blocks", config.list_argument("ssh_cidr_blocks") - [cidr]
       end
 
       # The tailscale role only joins the tailnet under the tailscale_reauth tag.  Joining is

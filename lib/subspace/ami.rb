@@ -4,7 +4,8 @@ module Subspace
     DEFAULT_RELEASE = "resolute"
 
     def self.latest(release:, profile:, region:)
-      pattern = "ubuntu/images/hvm-ssd-gp3/ubuntu-#{release}-*-amd64-server-*"
+      name = release.match?(/\A\d/) ? "*-#{release}" : "#{release}-*"
+      pattern = "ubuntu/images/hvm-ssd-gp3/ubuntu-#{name}-amd64-server-*"
       stdout = AwsCli.run("ec2", "describe-images",
         "--owners", "099720109477",
         "--filters", "Name=name,Values=#{pattern}",
@@ -15,7 +16,7 @@ module Subspace
 
       ami = stdout.lines.map(&:split).max_by(&:last)&.first
       if ami.nil?
-        abort "No AMI matched '#{pattern}' in profile #{profile}.  Is '#{release}' a real ubuntu release name?"
+        abort "No AMI matched '#{pattern}' in profile #{profile}.  Is '#{release}' a real ubuntu release name or version?"
       end
 
       ami
