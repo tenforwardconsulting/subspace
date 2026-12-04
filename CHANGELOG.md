@@ -12,6 +12,9 @@ This project attempts to follow [semantic versioning](https://semver.org/).
 
 ## Unreleased
 
+## 3.1.3
+  * Fix `postgresql_privs` argument to be `login_db` instead of `database`
+
 ## 3.1.2
   * Adds Newrelic infra config to enable server process metrics collection
   * Always ignore Client-IP header in nginx-rails
