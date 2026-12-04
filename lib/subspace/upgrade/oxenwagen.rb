@@ -57,6 +57,7 @@ module Subspace
       def launch
         state.require_phase! "initialized", "launching"
         if state.phase == "initialized"
+          check_ubuntu_release!
           check!
           check_has_workers!
           check_elastic_ip_headroom!
@@ -108,6 +109,7 @@ module Subspace
           to_hostnames("web").each { |hostname| verify_deployed! hostname }
           slots_for("worker").each_value { |slot| verify_worker! slot["from_hostname"], slot["to_hostname"] }
           check_same_release!
+          to_hostnames("web").each { |hostname| verify_web! from_hostnames("web").first, hostname }
 
           say "This puts #{to_hostnames("web").join ", "} into #{env}'s load balancer, waits for AWS"
           say "to report them healthy, then drains and removes #{from_hostnames("web").join ", "}."
@@ -292,6 +294,12 @@ module Subspace
         return if playbook "upgrade_verify_worker", [to_hostname, from_hostname], upgrade_host: to_hostname, from_host: from_hostname
 
         abort "upgrade_verify_worker failed on #{to_hostname}."
+      end
+
+      def verify_web!(from_hostname, to_hostname)
+        return if playbook "upgrade_verify_web", [to_hostname, from_hostname], upgrade_host: to_hostname, from_host: from_hostname
+
+        abort "upgrade_verify_web failed on #{to_hostname}."
       end
 
       def check_same_release!

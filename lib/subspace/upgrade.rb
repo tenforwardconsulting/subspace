@@ -24,7 +24,6 @@ module Subspace
       "oxenwagen" => Subspace::Upgrade::Oxenwagen,
     }
 
-    # Determine workhorse vs oxenwagen - fails hard if not 100% sure
     def self.strategy_for(env, options)
       env_dir = Terraform.dir_for env
       abort "There is no #{File.join env_dir, "main.tf"}.  Is '#{env}' the right environment?" unless File.exist? File.join(env_dir, "main.tf")

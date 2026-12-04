@@ -15,6 +15,16 @@ module Subspace
       STATE_REQUIRES = ["aws_instance.single"]
       STATE_FORBIDS = ["aws_lb", "aws_db_instance"]
 
+      # The servers can ssh to each other from --launch until --finalize or --abort, so the
+      # applies that open and close that path ride along with ones those phases already run
+      # instead of landing in the maintenance window.
+      INSTANCE_SSH_PHASES = %w[launching launched prepared copied cutting_over cutover aborting]
+
+      def check!(clean_plan: true)
+        check_instance_ssh!
+        super
+      end
+
       def migrate
         abort "#{template} environments migrate by hand.\n\n#{migration_instructions}"
       end
@@ -22,6 +32,7 @@ module Subspace
       def launch
         state.require_phase! "initialized", "launching"
         if state.phase == "initialized"
+          check_ubuntu_release!
           check!
           check_subspace_key!
           assert_clean_git_tree!
@@ -65,14 +76,14 @@ module Subspace
         verify_deployed! state["to_hostname"]
         record_site_response!
 
-        say "This opens #{env}'s maintenance window: #{state["from_hostname"]} stops serving now"
-        say "and stays down until `--cutover` or `--abort`.  The elastic IP does not move yet."
-        abort "Aborted." unless ask("Continue? [no] ").downcase.start_with? "y"
-
         # --launch opened it; this only covers someone having closed it by hand since.
         open_instance_ssh! unless config.allow_instance_ssh
         overwrite = !!state["db_copy_started"]
         check_db_copy! state["from_hostname"], state["to_hostname"], overwrite: overwrite
+
+        say "This opens #{env}'s maintenance window: #{state["from_hostname"]} stops serving now"
+        say "and stays down until `--cutover` or `--abort`.  The elastic IP does not move yet."
+        abort "Aborted." unless ask("Continue? [no] ").downcase.start_with? "y"
 
         # Recorded before the window opens, not after the phase completes, so an interrupted
         # --copy-db still tells --abort that the old server needs starting again.
@@ -134,6 +145,7 @@ module Subspace
         if state["window_open"]
           start_application! state["from_hostname"]
           maintenance_mode! :off, state["from_hostname"]
+          assert_not_in_maintenance_mode! state["from_hostname"]
         end
 
         state["window_open"] = false
@@ -181,7 +193,56 @@ module Subspace
         say "#{env} is running on #{state["to_hostname"]} (#{state["to_ami"]}).  Commit the config diff."
       end
 
+      def close_instance_ssh
+        unless config.allow_instance_ssh
+          say "allow_instance_ssh is already false in #{config.path}."
+          return
+        end
+
+        config.allow_instance_ssh = false
+        apply! instance_ssh_change
+      end
+
       private
+
+      def say_status_notes
+        if state["window_open"]
+          say ""
+          say "The maintenance window is OPEN: #{state["from_hostname"]} has puma, the workers and cron"
+          say "stopped and is showing the maintenance page."
+        end
+
+        if config.allow_instance_ssh
+          say ""
+          if instance_ssh_phase?
+            say "The servers can ssh to each other until --finalize or --abort closes it."
+          else
+            say "WARNING: allow_instance_ssh is still true.  Instances can ssh to each other."
+            say "Close it with `subspace upgrade #{env} --close-instance-ssh`."
+          end
+        end
+      end
+
+      def check_instance_ssh!
+        return unless config.allow_instance_ssh
+        return if instance_ssh_phase?
+
+        abort <<~EOS
+          allow_instance_ssh is true in #{config.path}, which means the instances in #{env}
+          can still ssh to each other.  It should only be open from --launch until --finalize.
+
+          Close it:  subspace upgrade #{env} --close-instance-ssh
+        EOS
+      end
+
+      def instance_ssh_phase?
+        State.exist?(env) && INSTANCE_SSH_PHASES.include?(state.phase)
+      end
+
+      # The module toggles a self-referencing ingress rule on the server group in place.
+      def instance_ssh_change
+        { address("aws_security_group.single") => ["update"] }
+      end
 
       def from_hostname
         hostname = config.hostname_for config.active_instance
@@ -216,7 +277,7 @@ module Subspace
         state["to_hostname"] = to_hostname
         state["from_ami"] = TerraformConfig.unquote config.instances[from_slot]["ami"]
         state["to_ami"] = target_ami
-        state["ubuntu_release"] = options.ami ? options.ubuntu_release : ubuntu_release
+        state["ubuntu_release"] = options.ubuntu_release
         state.save
 
         config.add_instance to_slot,
@@ -254,7 +315,7 @@ module Subspace
         FileUtils.mkdir_p "db/backups"
         path = File.join "db/backups", "#{hostname}-#{Time.now.utc.strftime "%Y%m%dT%H%M%SZ"}.dump"
         say "Backing #{hostname}'s database up to #{path} before anything else happens."
-        playbook_or_abort "db_dump", hostname, db_dump_dest: File.expand_path(path)
+        playbook_or_abort "db_dump", hostname, db_dump_dest: File.expand_path(path), db_dump_key: File.expand_path(subspace_pem)
 
         unless File.exist?(path) && File.size(path) > 0
           abort "#{path} is missing or empty.  Refusing to continue without a database backup."

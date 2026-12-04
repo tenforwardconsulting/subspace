@@ -1,0 +1,42 @@
+---
+# The load balancer's health check accepts a 301, which force_ssl answers before the app
+# routes anything.  Request / through nginx the way the load balancer forwards real traffic,
+# on an old web server and a new one, and require the new one to answer the same.
+- name: Record how an old web server answers
+  hosts: "{{ from_host }}"
+  gather_facts: false
+  tasks:
+    - name: Request / as forwarded by the load balancer
+      command:
+        argv: [curl, -s, -o, /dev/null, -w, "%{http_code} %{redirect_url}", --max-time, "10",
+               -H, "Host: {{ server_name }}", -H, "X-Forwarded-Proto: https", http://localhost/]
+      changed_when: false
+      failed_when: false
+      register: old_response
+
+    - name: Assert the old server is up
+      assert:
+        that: old_response.stdout is match('[23]')
+        fail_msg: >-
+          / on {{ inventory_hostname }} returned {{ old_response.stdout | trim }} (curl exit {{ old_response.rc }}),
+          so there is no working response to hold the new web servers to.
+
+- name: Verify a web server serves the application
+  hosts: "{{ upgrade_host }}"
+  gather_facts: false
+  tasks:
+    - name: Request / as forwarded by the load balancer
+      command:
+        argv: [curl, -s, -o, /dev/null, -w, "%{http_code} %{redirect_url}", --max-time, "10",
+               -H, "Host: {{ server_name }}", -H, "X-Forwarded-Proto: https", http://localhost/]
+      changed_when: false
+      failed_when: false
+      register: response
+
+    - name: Assert it answers as the old server does
+      assert:
+        that: response.stdout | trim == hostvars[from_host].old_response.stdout | trim
+        fail_msg: >-
+          / on {{ inventory_hostname }} returned {{ response.stdout | trim }} (curl exit {{ response.rc }}),
+          but {{ from_host }} returned {{ hostvars[from_host].old_response.stdout | trim }}.
+          Read the puma and nginx logs on {{ inventory_hostname }} before cutting over.

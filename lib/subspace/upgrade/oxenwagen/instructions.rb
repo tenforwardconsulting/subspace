@@ -62,7 +62,7 @@ module Subspace
 
         def next_step_for(phase)
           case phase
-          when "initialized" then "subspace upgrade #{env} --launch"
+          when "initialized" then "subspace upgrade #{env} --launch --ubuntu-release <release>"
           when "launching"
             <<~EOS
               A previous --launch did not finish.  The new servers may or may not exist yet.
@@ -95,9 +95,12 @@ module Subspace
                    bundle exec cap #{env} deploy
                 4. Verify each new web server over the tailnet: http://<tailscale ip>/ (or map the domain
                    to it in /etc/hosts for a faithful test -- there is no https on the instance)
-                5. subspace upgrade #{env} --cutover
+                5. Check that jobs on #{to_hostnames("worker").join ", "} are not failing: their job logs, and the
+                   retry, dead or failed queues
+                6. subspace upgrade #{env} --cutover
 
-              The old set is still serving all traffic.  Nothing is at risk yet.
+              The old web servers are still serving all traffic, but the new workers are already
+              running #{env}'s jobs alongside the old ones.
             EOS
           when "cutting_over"
             <<~EOS

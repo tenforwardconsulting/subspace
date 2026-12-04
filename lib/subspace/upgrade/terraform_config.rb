@@ -113,7 +113,7 @@ module Subspace
 
       def map_range(map)
         match = @source.match(/^[ \t]*#{map}[ \t]*=[ \t]*\{/)
-        raise "#{path} has no `#{map}` map.  Was its terraform module vendored by subspace #{Base::MINIMUM_MODULE_VERSION} or newer?" if match.nil?
+        raise "#{path} has no `#{map}` map." if match.nil?
 
         (match.begin(0)..matching_brace(@source, match.end(0) - 1))
       end

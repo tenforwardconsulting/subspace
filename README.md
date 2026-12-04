@@ -170,7 +170,7 @@ or `--finalize` is interrupted once terraform has started applying, re-run the s
 to finish it.
 
 `--check` refuses to run an upgrade against anything whose terraform state doesn't look like
-the topology, and it requires the terraform module vendored by subspace 3.1.1 or newer.
+the topology, and it requires a terraform module vendored by subspace.
 
 `--abort` destroys the new servers and leaves the environment on the old ones. It only exists
 until traffic has moved to the new servers. After that, the new servers hold the only current
@@ -190,7 +190,7 @@ locally - a dump nobody has restored isn't a backup.
     subspace upgrade <env> --check            # is this environment upgradeable?
     subspace upgrade <env> --revendor         # only if --check says the terraform module is too old
     subspace upgrade <env> --init             # record the start of an upgrade
-    subspace upgrade <env> --launch           # build the new server in terraform
+    subspace upgrade <env> --launch --ubuntu-release <release>  # build the new server in terraform
                                               # put a fresh tailscale_auth_key in the vault
     subspace upgrade <env> --provision        # bootstrap/provision it and join the tailnet, re-run until it succeeds
     bundle exec cap <env>_upgrade deploy      # deploy then verify it by hand
@@ -253,12 +253,12 @@ Once the config is migrated, the upgrade sequence is:
 
     subspace upgrade <env> --check             # is this environment upgradeable?
     subspace upgrade <env> --init              # record the start of an upgrade
-    subspace upgrade <env> --launch            # build the new server set in terraform
+    subspace upgrade <env> --launch --ubuntu-release <release>  # build the new server set in terraform
                                                # put a fresh tailscale_auth_key in the vault
     subspace upgrade <env> --provision         # bootstrap/provision them and join the tailnet, re-run until it succeeds
     bundle exec cap <env>_upgrade deploy       # deploy then verify it by hand
     bundle exec cap <env> deploy               # deploy the same commit to the base stage
-                                               # verify over the tailnet
+                                               # verify over the tailnet, and check jobs on the new workers aren't failing
     subspace upgrade <env> --cutover           # attach new servers to load balancer and remove the old ones
     subspace upgrade <env> --finalize          # destroy the old servers
 

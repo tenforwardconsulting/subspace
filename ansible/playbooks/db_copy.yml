@@ -15,6 +15,17 @@
       debug:
         msg: "{{ inventory_hostname }}: {{ postgres_version.stdout }}"
 
+    - name: Measure the source database
+      command: psql -tAc "SELECT pg_size_pretty(pg_database_size('{{ database_name }}'))"
+      changed_when: false
+      register: database_size
+      when: inventory_hostname == db_copy_source
+
+    - name: Report the size to copy
+      debug:
+        msg: "{{ database_name }} on {{ inventory_hostname }} is {{ database_size.stdout }}, copied by a single pg_dump | pg_restore stream."
+      when: inventory_hostname == db_copy_source
+
 - name: Refuse to copy from a server that is still serving traffic
   hosts: "{{ db_copy_source }}"
   gather_facts: false

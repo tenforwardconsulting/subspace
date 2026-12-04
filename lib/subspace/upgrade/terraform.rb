@@ -51,7 +51,6 @@ module Subspace
         JSON.parse capture("output", "-json", name)
       end
 
-      # 0 = no changes, 2 = changes pending, anything else = terraform failed
       def plan_exit_status
         Dir.chdir @dir do
           system("terraform", "plan", "-detailed-exitcode", "-input=false", out: $stdout, err: $stderr)

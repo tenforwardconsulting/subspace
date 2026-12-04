@@ -2,21 +2,18 @@
 - name: Back up the database
   hosts: "{{ upgrade_host }}"
   gather_facts: false
+  vars:
+    server: "{{ hostvars[inventory_hostname] }}"
   tasks:
-    - block:
-        - name: Dump the database
-          become: true
-          become_user: postgres
-          command: pg_dump -Fc --no-owner --no-acl -f /tmp/{{ database_name }}.dump {{ database_name }}
-
-        - name: Fetch the dump
-          fetch:
-            src: /tmp/{{ database_name }}.dump
-            dest: "{{ db_dump_dest }}"
-            flat: true
-      always:
-        - name: Remove the dump from the server
-          become: true
-          file:
-            path: /tmp/{{ database_name }}.dump
-            state: absent
+    # Streamed rather than written on the server, where it would share the root volume
+    # with the database and could fill it.
+    - name: Stream the dump to this machine
+      delegate_to: localhost
+      shell: >-
+        ssh -i {{ db_dump_key | quote }} -p {{ server.ansible_port | default(22) }} -o BatchMode=yes
+        {{ server.ansible_user }}@{{ server.ansible_host }}
+        'sudo -u postgres pg_dump -Fc --no-owner --no-acl {{ database_name }}'
+        > {{ db_dump_dest | quote }}
+        || { rm -f {{ db_dump_dest | quote }}; exit 1; }
+      args:
+        executable: /bin/bash

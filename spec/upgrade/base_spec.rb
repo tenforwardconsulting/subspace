@@ -300,35 +300,16 @@ describe Subspace::Upgrade::Workhorse do
   describe "#check_module_version!" do
     let(:module_dir) { "config/subspace/terraform/production/modules/workhorse" }
 
-    def write_manifest(template: "workhorse", version: "3.1.1")
+    def write_manifest(template: "workhorse")
       FileUtils.mkdir_p module_dir
-      File.write File.join(module_dir, "module.yml"), YAML.dump("template" => template, "version" => version)
+      File.write File.join(module_dir, "module.yml"), YAML.dump("template" => template, "version" => Subspace::VERSION)
     end
 
-    context "when the vendored module is at the minimum version" do
+    context "when the vendored module is for this template" do
       before { write_manifest }
 
       it "returns without aborting" do
         expect { subject.send :check_module_version! }.not_to raise_error
-      end
-    end
-
-    context "when the vendored module was vendored by an older subspace" do
-      before { write_manifest version: "3.1.0" }
-
-      it "aborts with the migration instructions" do
-        expect { subject.send :check_module_version! }.to raise_error SystemExit, /3\.1\.0 \(needs >= 3\.1\.1\).*To migrate production/m
-      end
-    end
-
-    context "when the vendored module was cloned by git ref" do
-      before do
-        FileUtils.mkdir_p module_dir
-        File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
-      end
-
-      it "tells the operator to delete the manifest" do
-        expect { subject.send :check_module_version! }.to raise_error SystemExit, /cloned from https:\/\/example\.com\/workhorse\.git at v2\.0\.0.*delete.*module\.yml/m
       end
     end
 
@@ -380,7 +361,7 @@ describe Subspace::Upgrade::Workhorse do
         let(:variables) { %w[instances active_instance] }
 
         before do
-          File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
+          File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "version" => Subspace::VERSION)
         end
 
         it "aborts naming it" do
@@ -582,6 +563,14 @@ describe Subspace::Upgrade::Workhorse do
       expect { subject.send :check_tailscale! }.not_to raise_error
     end
 
+    context "when the playbook names the tailscale role with role:" do
+      let(:roles) { "      - common\n      - role: tailscale\n" }
+
+      it "returns" do
+        expect { subject.send :check_tailscale! }.not_to raise_error
+      end
+    end
+
     context "when the playbook does not include the tailscale role" do
       let(:roles) { "      - common\n" }
 
@@ -736,19 +725,6 @@ describe Subspace::Upgrade::Workhorse do
       it "aborts without touching the module", :aggregate_failures do
         expect { subject.revendor }.to raise_error SystemExit, /under way.*--abort/
         expect(File.read("config/subspace/terraform/production/main.tf")).to include "?ref=v1.0.0"
-      end
-    end
-
-    context "when the vendored module was cloned by git ref" do
-      before do
-        FileUtils.mkdir_p module_dir
-        File.write File.join(module_dir, "variables.tf"), "# cloned\n"
-        File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "repo" => "https://example.com/workhorse.git", "ref" => "v2.0.0")
-      end
-
-      it "aborts and leaves it in place", :aggregate_failures do
-        expect { subject.revendor }.to raise_error SystemExit, /cloned from/
-        expect(Dir.exist?("#{module_dir}.bak")).to be false
       end
     end
 

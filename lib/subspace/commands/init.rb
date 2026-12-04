@@ -5,9 +5,10 @@ require 'subspace/ami'
 require 'subspace/upgrade'
 class Subspace::Commands::Init < Subspace::Commands::Base
   def initialize(args, options)
-    options.default env: "dev"
+    options.default env: "dev", aws_region: "us-west-2"
 
     @env = options.env
+    @aws_region = options.aws_region
     @template = options.template
 
     if options.ansibe.nil? && options.terraform.nil?
@@ -159,6 +160,6 @@ class Subspace::Commands::Init < Subspace::Commands::Base
 
   def set_latest_ami
     @latest_ami = Subspace::Ami.latest release: Subspace::Ami::DEFAULT_RELEASE,
-      profile: "subspace-#{project_name}", region: "us-west-2"
+      profile: "subspace-#{project_name}", region: @aws_region
   end
 end

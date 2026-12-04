@@ -12,7 +12,7 @@ module Subspace
 
         def next_step_for(phase)
           case phase
-          when "initialized" then "subspace upgrade #{env} --launch"
+          when "initialized" then "subspace upgrade #{env} --launch --ubuntu-release <release>"
           when "launching"
             <<~EOS
               A previous --launch did not finish.  #{state["to_hostname"]} (slot #{state["to_slot"]}) may or may not exist yet.
