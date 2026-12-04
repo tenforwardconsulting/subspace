@@ -15,6 +15,17 @@
       debug:
         msg: "{{ inventory_hostname }}: {{ postgres_version.stdout }}"
 
+    - name: Measure the source database
+      command: psql -tAc "SELECT pg_size_pretty(pg_database_size('{{ database_name }}'))"
+      changed_when: false
+      register: database_size
+      when: inventory_hostname == db_copy_source
+
+    - name: Report the size to copy
+      debug:
+        msg: "{{ database_name }} on {{ inventory_hostname }} is {{ database_size.stdout }}, copied by a single pg_dump | pg_restore stream."
+      when: inventory_hostname == db_copy_source
+
 - name: Refuse to copy from a server that is still serving traffic
   hosts: "{{ db_copy_source }}"
   gather_facts: false
@@ -31,14 +42,24 @@
       failed_when: false
       register: puma
 
+    - name: Find running workers and cron
+      shell: >-
+        systemctl list-units --type=service --state=active --no-legend --plain
+        'sidekiq*' 'resque*' 'delayed_job*' cron.service
+        | awk '{print $1}'
+      changed_when: false
+      register: running_units
+
     - name: Assert the source is quiesced
       assert:
         that:
           - maintenance_page.stat.exists
           - puma.stdout != "active"
+          - running_units.stdout_lines | length == 0
         fail_msg: >-
           {{ inventory_hostname }} is not quiesced (maintenance page
-          {{ "present" if maintenance_page.stat.exists else "absent" }}, puma {{ puma.stdout }}).
+          {{ "present" if maintenance_page.stat.exists else "absent" }}, puma {{ puma.stdout }},
+          running {{ running_units.stdout_lines | join(", ") if running_units.stdout_lines else "no workers or cron" }}).
           Turn maintenance mode on and stop puma and the workers first.  If the page is
           absent because this app has no public/maintenance.html, add one and deploy it --
           subspace needs it to keep users out while the database moves.  Pass --force to
@@ -93,26 +114,26 @@
       args:
         executable: /bin/bash
 
-- name: Count rows on the source
+- name: Summarize the tables on the source
   hosts: "{{ db_copy_source }}"
   gather_facts: false
   become: true
   become_user: postgres
   tasks:
-    - name: Pick the users table, or the largest table
-      command: >-
+    # The last id is an index lookup, where count(*) reads every row of a large table.
+    - name: Find the last id, or the row count when there is no id, of every table
+      command: &table_summary >-
         psql -tAd {{ database_name }} -c
-        "SELECT coalesce(to_regclass('users'),
-        (SELECT relid::regclass FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 1))"
+        "SELECT schemaname || '.' || relname || ' ' || coalesce((xpath('/row/v/text()', query_to_xml(
+        CASE WHEN EXISTS (SELECT FROM pg_attribute WHERE attrelid = relid AND attname = 'id' AND NOT attisdropped)
+        THEN format('SELECT (SELECT ''last id '' || id FROM %I.%I ORDER BY id DESC LIMIT 1) AS v', schemaname, relname)
+        ELSE format('SELECT count(*) || '' rows'' AS v FROM %I.%I', schemaname, relname) END,
+        false, true, '')))[1]::text, 'empty')
+        FROM pg_stat_user_tables ORDER BY 1"
       changed_when: false
-      register: count_table
+      register: source_tables
 
-    - name: Count the rows
-      command: psql -tAd {{ database_name }} -c "SELECT count(*) FROM {{ count_table.stdout }}"
-      changed_when: false
-      register: source_rows
-
-- name: Compare the row count on the destination
+- name: Compare the tables on the destination
   hosts: "{{ db_copy_destination }}"
   gather_facts: false
   become: true
@@ -120,15 +141,17 @@
   vars:
     source: "{{ hostvars[db_copy_source] }}"
   tasks:
-    - name: Count the rows
-      command: psql -tAd {{ database_name }} -c "SELECT count(*) FROM {{ source.count_table.stdout }}"
+    - name: Find the last id, or the row count when there is no id, of every table
+      command: *table_summary
       changed_when: false
-      register: destination_rows
+      register: destination_tables
 
-    - name: Assert the row counts match
+    - name: Assert the tables match
       assert:
-        that: destination_rows.stdout == source.source_rows.stdout
+        that: destination_tables.stdout_lines == source.source_tables.stdout_lines
         fail_msg: >-
-          {{ source.count_table.stdout }} has {{ source.source_rows.stdout }} rows on
-          {{ db_copy_source }} but {{ destination_rows.stdout }} on {{ inventory_hostname }}.
-        success_msg: "{{ source.count_table.stdout }}: {{ destination_rows.stdout }} rows on both sides."
+          Tables differ.  On {{ db_copy_source }} only:
+          {{ source.source_tables.stdout_lines | difference(destination_tables.stdout_lines) | join(', ') }}.
+          On {{ inventory_hostname }} only:
+          {{ destination_tables.stdout_lines | difference(source.source_tables.stdout_lines) | join(', ') }}.
+        success_msg: "All {{ destination_tables.stdout_lines | length }} tables match on both sides."

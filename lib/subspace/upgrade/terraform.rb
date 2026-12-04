@@ -5,8 +5,12 @@ module Subspace
     class Terraform
       PLAN_FILE = "subspace-upgrade.tfplan"
 
+      def self.dir_for(env)
+        File.join "config/subspace/terraform", env
+      end
+
       def initialize(env)
-        @dir = File.join "config/subspace/terraform", env
+        @dir = self.class.dir_for env
       end
 
       def run(*args)
@@ -28,7 +32,7 @@ module Subspace
         capture("state", "list").split("\n").map(&:strip)
       end
 
-      def key_pair_public_key
+      def resources
         modules = [JSON.parse(capture("show", "-json")).dig("values", "root_module")].compact
         resources = []
         until modules.empty?
@@ -36,6 +40,10 @@ module Subspace
           resources.concat mod.fetch("resources", [])
           modules.concat mod.fetch("child_modules", [])
         end
+        resources
+      end
+
+      def key_pair_public_key
         resources.find { |resource| resource["type"] == "aws_key_pair" }&.dig("values", "public_key")
       end
 
@@ -43,7 +51,6 @@ module Subspace
         JSON.parse capture("output", "-json", name)
       end
 
-      # 0 = no changes, 2 = changes pending, anything else = terraform failed
       def plan_exit_status
         Dir.chdir @dir do
           system("terraform", "plan", "-detailed-exitcode", "-input=false", out: $stdout, err: $stderr)

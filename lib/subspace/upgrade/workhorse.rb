@@ -1,24 +1,47 @@
 require 'digest'
+require 'subspace/upgrade/workhorse/instructions'
 module Subspace
   module Upgrade
     # One server, postgres and redis on the box, an elastic IP in front.  The upgrade
     # stands a second instance slot up beside the first, copies the database across in a
     # maintenance window, and moves the elastic IP.
     class Workhorse < Base
+      include Instructions
+
       TEMPLATE = "workhorse"
-      KEYED_RESOURCE = "aws_instance.single"
+      KEYED_RESOURCES = ["aws_instance.single"]
       REQUIRED_MODULE_VARIABLES = %w[instances active_instance allow_instance_ssh]
       REQUIRED_ROOT_OUTPUTS = %w[inventory instances active_instance allow_instance_ssh]
       STATE_REQUIRES = ["aws_instance.single"]
       STATE_FORBIDS = ["aws_lb", "aws_db_instance"]
 
+      # The servers can ssh to each other from --launch until --finalize or --abort, so the
+      # applies that open and close that path ride along with ones those phases already run
+      # instead of landing in the maintenance window.
+      INSTANCE_SSH_PHASES = %w[launching launched prepared copied cutting_over cutover aborting]
+
+      def check!(clean_plan: true)
+        check_instance_ssh!
+        super
+      end
+
+      def migrate
+        abort "#{template} environments migrate by hand.\n\n#{migration_instructions}"
+      end
+
+      def stop
+        abort "#{template} upgrades go straight from --cutover to --finalize, which dumps the old server's database first."
+      end
+
       def launch
         state.require_phase! "initialized", "launching"
         if state.phase == "initialized"
-          check!
-          check_subspace_key!
+          check_ubuntu_release!
           assert_clean_git_tree!
+          check_subspace_key!
+          check!
           add_next_instance!
+          open_operator_ssh!
           config.allow_instance_ssh = true
         else
           check! clean_plan: false
@@ -38,10 +61,15 @@ module Subspace
         state.require_phase! "launched", "prepared"
         check!
 
-        Subspace::Commands::Bootstrap.new [state["to_hostname"]], options
-        copy_letsencrypt!
-        provision! state["to_hostname"]
-        join_tailnet! state["to_hostname"]
+        # A new server's ubuntu user accepts only subspace.pem until it is on the tailnet.
+        with_key_in_agent do
+          Subspace::Commands::Bootstrap.new [state["to_hostname"]], options
+          copy_letsencrypt!
+          provision! state["to_hostname"]
+          mask_cron! state["to_hostname"]
+          join_tailnet! state["to_hostname"]
+        end
+        close_operator_ssh!
         write_capistrano_stage!
 
         state.advance! "prepared"
@@ -57,14 +85,14 @@ module Subspace
         verify_deployed! state["to_hostname"]
         record_site_response!
 
-        say "This opens #{env}'s maintenance window: #{state["from_hostname"]} stops serving now"
-        say "and stays down until `--cutover` or `--abort`.  The elastic IP does not move yet."
-        abort "Aborted." unless ask("Continue? [no] ").downcase.start_with? "y"
-
         # --launch opened it; this only covers someone having closed it by hand since.
         open_instance_ssh! unless config.allow_instance_ssh
         overwrite = !!state["db_copy_started"]
         check_db_copy! state["from_hostname"], state["to_hostname"], overwrite: overwrite
+
+        say "This opens #{env}'s maintenance window: #{state["from_hostname"]} stops serving now"
+        say "and stays down until `--cutover` or `--abort`.  The elastic IP does not move yet."
+        abort "Aborted." unless ask("Continue? [no] ").downcase.start_with? "y"
 
         # Recorded before the window opens, not after the phase completes, so an interrupted
         # --copy-db still tells --abort that the old server needs starting again.
@@ -74,6 +102,7 @@ module Subspace
         maintenance_mode! :on, state["from_hostname"]
         verify_maintenance_page! state["from_hostname"]
         stop_application! state["from_hostname"]
+        stop_workers! state["to_hostname"]
 
         state["db_copy_started"] = true
         state.save
@@ -102,6 +131,8 @@ module Subspace
 
         flip_active_instance! state["to_slot"]
         promote_capistrano_stage!
+        start_application! state["to_hostname"]
+        unmask_cron! state["to_hostname"]
 
         # Recorded before the checks below: the elastic IP has moved, so the new server is
         # live and `--abort` must never be able to destroy it.
@@ -123,6 +154,7 @@ module Subspace
         if state["window_open"]
           start_application! state["from_hostname"]
           maintenance_mode! :off, state["from_hostname"]
+          assert_not_in_maintenance_mode! state["from_hostname"]
         end
 
         state["window_open"] = false
@@ -130,8 +162,9 @@ module Subspace
         remove_host! state["to_hostname"]
         FileUtils.rm_f capistrano_stage_path
 
-        config.remove_instance state["to_slot"]
+        config.remove_instance state["to_slot"] if config.instances.key? state["to_slot"]
         config.allow_instance_ssh = false
+        remove_operator_ssh_cidr
         apply!(instance_ssh_change.merge(address(%(aws_instance.single["#{state["to_slot"]}"])) => ["delete"]),
           starting: "aborting")
 
@@ -150,6 +183,7 @@ module Subspace
           say "This permanently destroys #{state["from_hostname"]} (slot #{state["from_slot"]}) and its database."
           say "After this there is no way back, only the dump this step takes and the backup you took"
           say "yourself at --launch."
+          say redis_drain_note([state["from_hostname"]]) if runs_redis?
           abort "Aborted." unless ask("Type #{state["from_hostname"]} to confirm: ").strip == state["from_hostname"]
 
           backup_database! state["from_hostname"]
@@ -169,10 +203,78 @@ module Subspace
         say "#{env} is running on #{state["to_hostname"]} (#{state["to_ami"]}).  Commit the config diff."
       end
 
+      def close_instance_ssh
+        unless config.allow_instance_ssh
+          say "allow_instance_ssh is already false in #{config.path}."
+          return
+        end
+
+        config.allow_instance_ssh = false
+        apply! instance_ssh_change
+      end
+
       private
 
+      def say_status_notes
+        if state["window_open"]
+          say ""
+          say "The maintenance window is OPEN: #{state["from_hostname"]} has puma, the workers and cron"
+          say "stopped and is showing the maintenance page."
+        end
+
+        if config.allow_instance_ssh
+          say ""
+          if instance_ssh_phase?
+            say "The servers can ssh to each other until --finalize or --abort closes it."
+          else
+            say "WARNING: allow_instance_ssh is still true.  Instances can ssh to each other."
+            say "Close it with `subspace upgrade #{env} --close-instance-ssh`."
+          end
+        end
+      end
+
+      def check_instance_ssh!
+        return unless config.allow_instance_ssh
+        return if instance_ssh_phase?
+
+        abort <<~EOS
+          allow_instance_ssh is true in #{config.path}, which means the instances in #{env}
+          can still ssh to each other.  It should only be open from --launch until --finalize.
+
+          Close it:  subspace upgrade #{env} --close-instance-ssh
+        EOS
+      end
+
+      def instance_ssh_phase?
+        State.exist?(env) && INSTANCE_SSH_PHASES.include?(state.phase)
+      end
+
+      # The module toggles a self-referencing ingress rule on the server group in place.
+      def instance_ssh_change
+        { address("aws_security_group.single") => ["update"] }
+      end
+
+      def operator_ssh_change
+        instance_ssh_change
+      end
+
       def from_hostname
-        config.hostname_for config.active_instance
+        hostname = config.hostname_for config.active_instance
+        if hostname.include? "${"
+          abort "Slot #{config.active_instance}'s hostname is '#{hostname}'.  Replace it in #{config.path} with " \
+            "the literal name terraform gives it, then check `terraform plan` shows no changes."
+        end
+        hostname
+      end
+
+      def check_remote_storage!
+        super
+        playbook_or_abort "upgrade_local_files", from_hostname
+      end
+
+      def stop_workers!(hostname)
+        say "Stopping the workers on #{hostname} so they do not run the copied jobs before --cutover"
+        playbook_or_abort "upgrade_quiesce", hostname, quiesce_units: "'sidekiq*' 'resque*' 'delayed_job*'"
       end
 
       def add_next_instance!
@@ -189,7 +291,7 @@ module Subspace
         state["to_hostname"] = to_hostname
         state["from_ami"] = TerraformConfig.unquote config.instances[from_slot]["ami"]
         state["to_ami"] = target_ami
-        state["ubuntu_release"] = options.ami ? options.ubuntu_release : ubuntu_release
+        state["ubuntu_release"] = options.ubuntu_release
         state.save
 
         config.add_instance to_slot,
@@ -214,16 +316,6 @@ module Subspace
         hostname
       end
 
-      def ubuntu_release
-        options.ubuntu_release || Subspace::Ami::DEFAULT_RELEASE
-      end
-
-      def target_ami
-        options.ami || Subspace::Ami.latest(release: ubuntu_release, profile: aws_profile)
-      end
-
-      # ------------------------------------------------------------- data
-
       # Subspace does not take this one.  A dump nobody has restored is not a backup, and
       # verifying it means loading it somewhere only you have.
       def confirm_database_backup!(hostname)
@@ -237,7 +329,7 @@ module Subspace
         FileUtils.mkdir_p "db/backups"
         path = File.join "db/backups", "#{hostname}-#{Time.now.utc.strftime "%Y%m%dT%H%M%SZ"}.dump"
         say "Backing #{hostname}'s database up to #{path} before anything else happens."
-        playbook_or_abort "db_dump", hostname, db_dump_dest: File.expand_path(path)
+        playbook_or_abort "db_dump", hostname, db_dump_dest: File.expand_path(path), db_dump_key: File.expand_path(subspace_pem)
 
         unless File.exist?(path) && File.size(path) > 0
           abort "#{path} is missing or empty.  Refusing to continue without a database backup."
@@ -258,49 +350,6 @@ module Subspace
         Subspace::Commands::DbCopy.new [source, destination], options, overwrite: overwrite, check_only: true
       end
 
-      # --------------------------------------------------------- application
-
-      def provision!(hostname)
-        say "Provisioning #{hostname}"
-        set_subspace_version
-        unless ansible_playbook("#{env}.yml", "--limit", hostname)
-          abort "Provisioning #{hostname} failed."
-        end
-      end
-
-      # The tailscale role only joins the tailnet under the tailscale_reauth tag.  Joining is
-      # skipped when the server already has an address, since a reauth can hand out a new one.
-      def join_tailnet!(hostname)
-        address = tailscale_ip hostname
-        unless address
-          unless ansible_playbook("#{env}.yml", "--limit", hostname, "--tags", "tailscale_reauth")
-            abort "Joining #{hostname} to the tailnet failed."
-          end
-          address = tailscale_ip(hostname) or abort "#{hostname} has no tailscale address after joining the tailnet."
-        end
-
-        vars = inventory.hosts.fetch(hostname).vars
-        return if vars["ansible_host"] == address
-
-        vars["ansible_host"] = address
-        inventory.write
-        @inventory = nil
-        learn_host_key! address
-        say "#{hostname} is now addressed by its tailscale IP, #{address}"
-      end
-
-      def tailscale_ip(hostname)
-        stdout, _, status = Open3.capture3("ansible", hostname, "-o", "-m", "command", "-a", "tailscale ip -4",
-          chdir: "config/subspace")
-        stdout[/\(stdout\)\s*(\S+)/, 1] if status.success?
-      end
-
-      def verify_deployed!(hostname)
-        unless playbook("upgrade_verify", hostname, upgrade_host: hostname)
-          abort "#{hostname} is not ready to take traffic.  Deploy to it and verify it first."
-        end
-      end
-
       def maintenance_mode!(on_or_off, hostname)
         say "Maintenance mode #{on_or_off} for #{hostname}"
         # Always limited: the new host shares the <env>_web group, so an unlimited call
@@ -310,16 +359,6 @@ module Subspace
           "--limit", hostname, "--tags=maintenance_#{on_or_off}")
           abort "Could not turn maintenance mode #{on_or_off} on #{hostname}."
         end
-      end
-
-      def stop_application!(hostname)
-        say "Stopping puma, the workers and cron on #{hostname} (a maintenance page does not stop background jobs)"
-        playbook_or_abort "upgrade_quiesce", hostname
-      end
-
-      def start_application!(hostname)
-        say "Starting puma, the workers and cron back up on #{hostname}"
-        playbook_or_abort "upgrade_unquiesce", hostname
       end
 
       def verify_maintenance_page!(hostname)
@@ -383,8 +422,6 @@ module Subspace
         EOS
       end
 
-      # ---------------------------------------------------------- terraform
-
       def open_instance_ssh!
         config.allow_instance_ssh = true
         apply! instance_ssh_change
@@ -395,21 +432,8 @@ module Subspace
         apply!({ address("aws_eip_association.eip_assoc") => %w[create update delete] }, starting: "cutting_over")
       end
 
-      # ---------------------------------------------------------- capistrano
-
-      def capistrano_stage_path
-        "config/deploy/#{env}_upgrade.rb"
-      end
-
-      def base_stage_path
-        "config/deploy/#{env}.rb"
-      end
-
-      # Capistrano derives rails_env (and anything else lazily reading :stage) from the
-      # stage name, so the upgrade stage claims to be the base one.
       def write_capistrano_stage!
-        header = "# Generated by Subspace from #{base_stage_path}\nset :stage, :#{env}\n"
-        File.write capistrano_stage_path, header + stage_for_new_host
+        File.write capistrano_stage_path, stage_header + stage_for_new_host
         say "Wrote #{capistrano_stage_path}"
       end
 
@@ -427,144 +451,6 @@ module Subspace
 
         address = inventory.hosts.fetch(state["to_hostname"]).vars["ansible_host"]
         base_stage.gsub(server_line) { "#{$1}#{address}" }
-      end
-
-      # ------------------------------------------------------------- output
-
-      def playbook_or_abort(name, hostname, **extra_vars)
-        return if playbook name, hostname, upgrade_host: hostname, **extra_vars
-
-        abort "#{name} failed on #{hostname}."
-      end
-
-      def next_step_for(phase)
-        case phase
-        when "initialized" then "subspace upgrade #{env} --launch"
-        when "launching"
-          <<~EOS
-            A previous --launch did not finish.  #{state["to_hostname"]} (slot #{state["to_slot"]}) may or may not exist yet.
-
-              subspace upgrade #{env} --launch   # finish creating #{state["to_hostname"]}
-              subspace upgrade #{env} --abort    # or back out: destroy #{state["to_hostname"]}
-
-            #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "launched"
-          <<~EOS
-            #{state["to_hostname"]} is running (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}) but not provisioned yet.
-
-              1. Commit the config diff
-              2. subspace upgrade #{env} --provision   # safe to re-run until it succeeds
-
-            #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "prepared"
-          return <<~EOS if state["window_open"]
-            A previous --copy-db did not finish.  #{state["from_hostname"]} may have puma, the workers
-            and cron stopped, it is showing the maintenance page, and #{state["to_hostname"]} may hold
-            part of the copy.
-
-              subspace upgrade #{env} --copy-db   # copy again, overwriting #{state["to_hostname"]}'s database
-              subspace upgrade #{env} --abort     # or back out: destroy #{state["to_hostname"]},
-                                                  # restart #{state["from_hostname"]}
-          EOS
-
-          <<~EOS
-            #{state["to_hostname"]} is provisioned at #{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")} (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}).
-
-              1. Join #{state["to_hostname"]} to the tailnet: create a reusable, tagged tailscale auth key
-                 (1-day expiry), set tailscale_auth_key in the #{env} vault, then
-                 subspace provision #{env} --tags=tailscale_reauth --limit #{state["to_hostname"]}
-              2. replace the ips in deploy/#{env}.rb and inventory.yml
-              3. bundle exec cap #{env}_upgrade deploy
-              4. Verify the app: ssh in, check the logs, and browse https://<address>/ (expect a
-                 certificate warning), or map your domain to it in /etc/hosts for a faithful test
-              5. subspace upgrade #{env} --copy-db
-
-            #{state["from_hostname"]} is still serving all traffic.  Nothing is at risk yet.
-          EOS
-        when "copied"
-          <<~EOS
-            #{state["from_hostname"]}'s database is now on #{state["to_hostname"]}, which is running the
-            real data on its own address.  #{state["from_hostname"]} has puma, the workers and cron
-            stopped and is showing the maintenance page, so nothing is writing to either database.
-
-              1. Verify #{state["to_hostname"]} against the real data: https://#{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")}/ (expect a
-                 certificate warning), or map your domain to it in /etc/hosts for a faithful test
-              2. subspace upgrade #{env} --cutover   # move the elastic IP, end the window
-                 subspace upgrade #{env} --abort     # or back out: destroy #{state["to_hostname"]},
-                                                     # restart #{state["from_hostname"]}
-
-            The window is open, so users are seeing the maintenance page until you do one or
-            the other.  Both are still safe: nothing has written to #{state["from_hostname"]} since
-            its app stopped.
-          EOS
-        when "cutting_over"
-          <<~EOS
-            A previous --cutover did not finish.  The elastic IP may already point at
-            #{state["to_hostname"]}, so it may be taking writes and there is no --abort.
-
-              subspace upgrade #{env} --cutover   # finish moving the elastic IP
-          EOS
-        when "cutover"
-          <<~EOS
-            #{state["to_hostname"]} is live on the elastic IP, and #{base_stage_path} now deploys to it.
-            #{state["from_hostname"]} is still running with the data it had at cutover -- leave it
-            up as long as you like.
-
-              subspace upgrade #{env} --finalize    # destroy #{state["from_hostname"]} for good
-          EOS
-        when "finalizing"
-          <<~EOS
-            A previous --finalize did not finish.  #{state["from_hostname"]} may already be destroyed.
-            Its database was dumped to #{state["backup_path"]}.
-
-              subspace upgrade #{env} --finalize   # finish destroying #{state["from_hostname"]}
-          EOS
-        when "aborting"
-          <<~EOS
-            #{state["from_hostname"]} is back in service.  #{state["to_hostname"]} (slot #{state["to_slot"]}) has not been destroyed yet.
-
-              subspace upgrade #{env} --abort   # destroy #{state["to_hostname"]}
-          EOS
-        when "finalized" then "Nothing.  This upgrade is done -- commit the config diff and delete #{State.path_for env}."
-        end
-      end
-
-      def migration_instructions
-        <<~EOS
-          To migrate #{env} (one time, ~5 minutes, no downtime):
-
-            1. Re-vendor the module:
-                 subspace upgrade #{env} --revendor       # copies the module from subspace #{Subspace::VERSION}, keeps a .bak
-            2. Install the vendored module:
-                 terraform init
-            3. In #{config.path} replace
-                 instance_ami = "ami-0abc..."
-                 instance_type = "t3.medium"
-                 instance_hostname = "#{env}-app1"
-                 instance_volume_size = 20
-               with
-                 instances = {
-                   "1" = {
-                     hostname      = "#{env}-app1"
-                     ami           = "ami-0abc..."
-                     instance_type = "t3.medium"
-                     volume_size   = 20
-                   }
-                 }
-                 active_instance = "1"
-            4. Re-export the module's outputs at the root of that same file, so
-               `terraform output` can see them:
-                 output "inventory"          { value = module.#{config.module_name}.inventory }
-                 output "instances"          { value = module.#{config.module_name}.instances }
-                 output "active_instance"    { value = module.#{config.module_name}.active_instance }
-                 output "allow_instance_ssh" { value = module.#{config.module_name}.allow_instance_ssh }
-            5. Move the existing instance into its new state address:
-                 terraform state mv 'module.#{config.module_name}.aws_instance.single' 'module.#{config.module_name}.aws_instance.single["1"]'
-            6. terraform plan   # MUST show "No changes".  If it shows a replacement, stop
-                                # and ask -- do not apply.
-        EOS
       end
     end
   end

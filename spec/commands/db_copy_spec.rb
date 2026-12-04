@@ -14,6 +14,7 @@ describe Subspace::Commands::DbCopy do
     allow_any_instance_of(described_class).to receive(:env).and_return "production"
     allow_any_instance_of(described_class).to receive(:terraform).and_return terraform
     allow_any_instance_of(described_class).to receive(:system).and_return true
+    allow_any_instance_of(described_class).to receive(:key_in_agent?).and_return false
     allow(terraform).to receive(:output).with("allow_instance_ssh").and_return true
     allow(terraform).to receive(:output).with("instances").and_return instances
   end
@@ -74,6 +75,20 @@ describe Subspace::Commands::DbCopy do
     expect(calls).to eq [%w[ssh-add -t 3600 config/subspace/subspace.pem], %w[ssh-add -d config/subspace/subspace.pem]]
     expect(mitogen).to eq "1"
     expect(ENV["DISABLE_MITOGEN"]).to eq was
+  end
+
+  context "when the key is already in the agent" do
+    before { allow_any_instance_of(described_class).to receive(:key_in_agent?).and_return true }
+
+    it "leaves the agent alone" do
+      calls = []
+      allow_any_instance_of(described_class).to receive(:system) { |_, *a| calls << a }
+      allow_any_instance_of(described_class).to receive(:ansible_playbook).and_return true
+
+      described_class.new %w[production-app1 production-app2], options
+
+      expect(calls).to be_empty
+    end
   end
 
   context "when the playbook fails" do

@@ -2,11 +2,12 @@ require 'fileutils'
 require 'tmpdir'
 require 'commander'
 require 'subspace/ami'
+require 'subspace/ec2'
+require 'subspace/elb'
 require 'subspace/inventory'
 require 'subspace/commands/base'
 require 'subspace/commands/bootstrap'
 require 'subspace/commands/db_copy'
-require 'subspace/commands/init'
 require 'subspace/commands/inventory'
 require 'subspace/upgrade/module_manifest'
 require 'subspace/upgrade/state'
@@ -23,9 +24,8 @@ module Subspace
       "oxenwagen" => Subspace::Upgrade::Oxenwagen,
     }
 
-    # Determine workhorse vs oxenwagen - fails hard if not 100% sure
     def self.strategy_for(env, options)
-      env_dir = File.join "config/subspace/terraform", env
+      env_dir = Terraform.dir_for env
       abort "There is no #{File.join env_dir, "main.tf"}.  Is '#{env}' the right environment?" unless File.exist? File.join(env_dir, "main.tf")
 
       recorded = State.exist?(env) ? State.read(env)["template"] : nil

@@ -21,6 +21,7 @@
       become: true
       command: systemctl is-active puma.service
       changed_when: false
+      failed_when: false
       register: puma
 
     - name: Look for a maintenance page
