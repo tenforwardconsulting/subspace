@@ -19,6 +19,7 @@ require 'subspace/upgrade/oxenwagen'
 
 module Subspace
   module Upgrade
+    MIGRATION_SKILL = File.expand_path "../../claude/skills/module-migration/SKILL.md", __dir__
     STRATEGIES = {
       "workhorse" => Subspace::Upgrade::Workhorse,
       "oxenwagen" => Subspace::Upgrade::Oxenwagen,
@@ -53,6 +54,10 @@ module Subspace
           Could not determine which terraform template #{env} uses.  `subspace upgrade` reads it
           from the module source in #{File.join env_dir, "main.tf"} and from the
           #{ModuleManifest::FILENAME} manifest in #{File.join env_dir, "modules"}.
+
+          If #{env}'s terraform is forked or set up by hand, paste this into a Claude session to
+          have it walk you through moving it onto a vendored module:
+            Follow #{MIGRATION_SKILL}
         EOS
       end
 

@@ -93,7 +93,12 @@ module Subspace
 
         if first_vendor
           if Dir.exist? module_dir
-            abort "#{module_dir} exists but has no #{ModuleManifest::FILENAME}, so subspace can't tell which of its files are yours.  Move it aside, then re-run."
+            abort <<~EOS
+              #{module_dir} exists but has no #{ModuleManifest::FILENAME}, so subspace can't tell which of its files are yours.  Move it aside, then re-run.
+
+              If it's a fork, paste this into a Claude session to have it walk you through moving #{env} onto a vendored module:
+                Follow #{MIGRATION_SKILL}
+            EOS
           end
           FileUtils.mkdir_p File.dirname(module_dir)
           say "Copying the #{template} module from subspace #{Subspace::VERSION} into #{module_dir}"
