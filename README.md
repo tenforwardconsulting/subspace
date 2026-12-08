@@ -203,12 +203,18 @@ locally - a dump nobody has restored isn't a backup.
     subspace upgrade <env> --copy-db          # maintenance window opens: copy the db across
                                               # then verify the new server on its own IP
     subspace upgrade <env> --cutover          # move the elastic IP, window closes
+    subspace upgrade <env> --stop             # dump the old server's database and stop it, then check everything still works
     subspace upgrade <env> --finalize         # destroy the old server
 
 The maintenance window is split across two commands. `--copy-db` stops puma, the
 workers and cron on the old server, moves the data, and stops. The new server is reachable on its own public address,
 while users still see the maintenance page. Verify it properly there then
 run `--cutover`. If it doesn't look right, `--abort` puts the old server back.
+
+`--stop` dumps the old server's database into `db/backups/`, then stops the old server
+without destroying it, so anything still depending on it breaks while it can be started
+again from the AWS console. `--finalize` only runs after it. `--cutover` and `--stop` warn
+when the new server isn't running a worker the old one ran before `--copy-db`.
 
 `--copy-db` checks that the old server really is returning its maintenance page before it
 copies anything, so your app needs a `public/maintenance.html` deployed.
@@ -430,7 +436,10 @@ Note: we grant the deploy user limited sudo access to run `service xyz restart` 
 
 ### delayed_job
 
-Install monitoring and automatic startup for delayed job workers via monit. You MUST set the `job_queues` variable as follows:
+Installs a systemd service for each delayed_job worker, `delayed_job_<queue><n>`, grouped
+under `delayed_job.target`. Provisioning enables them but starts nothing, because they run
+from the deployed release: your deploy starts them. You MUST set the `job_queues` variable
+as follows:
 
     job_queues:
       - default
@@ -451,6 +460,18 @@ Please note that by default, delayed job does not set a queue (eg it uses the "n
 
     # config/initializers/delayed_job.rb
     Delayed::Worker.default_queue_name = 'default'
+
+Restart the workers from your capistrano restart task through the target, which starts every
+worker provisioning installed, including ones that have never run:
+
+    execute :sudo, :systemctl, :restart, "delayed_job.target"
+
+Don't restart them with a glob such as `systemctl restart 'delayed_job*'`: a glob skips
+workers that aren't already running, so a new server's workers never start.
+
+Each worker's name includes its position in `job_queues`, and provisioning stops and removes
+any worker the list no longer names. Deploy after changing `job_queues`: provisioning starts
+none of the renamed workers.
 
 Defaults:
 

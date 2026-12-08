@@ -74,7 +74,7 @@ Subspace.configure do |config|
   config.role "postgresql", groups: [:db]
   config.role "delayed_job", vars: {
       delayed_job_command: "bin/delayed_job",
-      delayed_job_queues: ["default"]
+      job_queues: ["default"]
     }
 
   config.role "logrotate"

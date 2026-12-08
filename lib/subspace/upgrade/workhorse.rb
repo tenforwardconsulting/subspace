@@ -18,7 +18,7 @@ module Subspace
       # The servers can ssh to each other from --launch until --finalize or --abort, so the
       # applies that open and close that path ride along with ones those phases already run
       # instead of landing in the maintenance window.
-      INSTANCE_SSH_PHASES = %w[launching launched prepared copied cutting_over cutover aborting]
+      INSTANCE_SSH_PHASES = %w[launching launched prepared copied cutting_over cutover stopping stopped aborting]
 
       def check!(clean_plan: true)
         check_instance_ssh!
@@ -27,10 +27,6 @@ module Subspace
 
       def migrate
         abort "#{template} environments migrate by hand.\n\n#{migration_instructions}"
-      end
-
-      def stop
-        abort "#{template} upgrades go straight from --cutover to --finalize, which dumps the old server's database first."
       end
 
       def launch
@@ -87,6 +83,7 @@ module Subspace
         verify_deployed! state["to_hostname"]
         check_same_release!
         record_site_response!
+        record_worker_units!
 
         # --launch opened it; this only covers someone having closed it by hand since.
         open_instance_ssh! unless config.allow_instance_ssh
@@ -144,8 +141,36 @@ module Subspace
 
         health_check!
         assert_not_in_maintenance_mode! state["to_hostname"]
+        warn_missing_workers!
 
         say next_step_for "cutover"
+      end
+
+      def stop
+        state.require_phase! "cutover", "stopping"
+        if state.phase == "cutover"
+          # The old server's public IP changed when the elastic IP left it, and that would
+          # otherwise show up as a dirty plan.
+          terraform.refresh_state
+          check!
+          warn_missing_workers!
+
+          say "This dumps #{state["from_hostname"]}'s database, then stops #{state["from_hostname"]} (#{from_instance_id}) without"
+          say "destroying it.  Anything still using it breaks now, while its disk remains and it can be"
+          say "started again from the AWS console."
+          say redis_drain_note([state["from_hostname"]]) if runs_redis?
+          abort "Aborted." unless ask("Continue? [no] ").downcase.start_with? "y"
+
+          backup_database! state["from_hostname"]
+          state.advance! "stopping"
+        else
+          check! clean_plan: false
+        end
+
+        Ec2.stop_instances [from_instance_id], profile: aws_profile, region: config.aws_region
+
+        state.advance! "stopped"
+        say next_step_for "stopped"
       end
 
       def abort_upgrade
@@ -176,20 +201,18 @@ module Subspace
       end
 
       def finalize
-        state.require_phase! "cutover", "finalizing"
-        if state.phase == "cutover"
+        state.require_phase! "stopped", "finalizing"
+        if state.phase == "stopped"
           # The old server's public IP changes when the elastic IP leaves it or it is stopped
           # and started, and that would otherwise show up as a dirty plan.
           terraform.refresh_state
           check!
 
           say "This permanently destroys #{state["from_hostname"]} (slot #{state["from_slot"]}) and its database."
-          say "After this there is no way back, only the dump this step takes and the backup you took"
-          say "yourself at --launch."
-          say redis_drain_note([state["from_hostname"]]) if runs_redis?
+          say "After this there is no way back, only the dump --stop took (#{state["backup_path"]}) and the"
+          say "backup you took yourself at --launch."
           abort "Aborted." unless ask("Type #{state["from_hostname"]} to confirm: ").strip == state["from_hostname"]
 
-          backup_database! state["from_hostname"]
           config.remove_instance state["from_slot"]
           config.allow_instance_ssh = false
         else
@@ -278,6 +301,48 @@ module Subspace
       def stop_workers!(hostname)
         say "Stopping the workers on #{hostname} so they do not run the copied jobs before --cutover"
         playbook_or_abort "upgrade_quiesce", hostname, quiesce_units: "'sidekiq*' 'resque*' 'delayed_job*'"
+      end
+
+      def from_instance_id
+        terraform.output("instances").fetch(state["from_slot"]).fetch("id")
+      end
+
+      # Recorded once: a retried --copy-db finds the old server's workers already stopped.
+      def record_worker_units!
+        return if state["worker_units"]
+
+        say "Recording the workers running on #{state["from_hostname"]}"
+        units = worker_units(state["from_hostname"]) or abort "Could not list the workers running on #{state["from_hostname"]}."
+        state["worker_units"] = units
+        state.save
+      end
+
+      def warn_missing_workers!
+        running = worker_units state["to_hostname"]
+        unless running
+          say "WARNING: could not list the workers running on #{state["to_hostname"]}, so nothing has checked"
+          say "it runs the ones #{state["from_hostname"]} did."
+          return
+        end
+
+        missing = state["worker_units"] - running
+        return if missing.empty?
+
+        say "WARNING: #{missing.join(", ")} ran on #{state["from_hostname"]} but #{missing.one? ? "is" : "are"} not active on #{state["to_hostname"]}."
+        say "Start #{missing.one? ? "it" : "them"} and read the unit logs."
+        if missing.any? { |unit| unit.start_with? "delayed_job" }
+          say "A deploy that restarts delayed_job with a glob skips units that are not running; restart delayed_job.target instead."
+        end
+      end
+
+      def worker_units(hostname)
+        FileUtils.mkdir_p "tmp/subspace"
+        path = File.expand_path File.join("tmp/subspace", "#{env}-worker-units")
+        return unless playbook "upgrade_worker_units", hostname, upgrade_host: hostname, worker_units_file: path
+
+        File.read(path).split
+      ensure
+        FileUtils.rm_f path if path
       end
 
       def add_next_instance!

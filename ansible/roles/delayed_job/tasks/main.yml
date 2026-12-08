@@ -1,6 +1,20 @@
 ---
   - set_fact: delayed_job_installed="true"
 
+  - name: Install systemd delayed_job target
+    become: true
+    template:
+      src: delayed-job.target
+      dest: /etc/systemd/system/delayed_job.target
+
+  - name: List the delayed_job services job_queues defines
+    set_fact:
+      delayed_job_units: "{{ delayed_job_units | default([]) + ['delayed_job_' ~ item ~ loop_index ~ '.service'] }}"
+    loop: "{{ job_queues }}"
+    loop_control:
+      loop_var: item
+      index_var: loop_index
+
   - name: Install systemd delayed_job script
     become: true
     vars:
@@ -23,4 +37,46 @@
     loop_control:
       loop_var: item
       index_var: loop_index
+
+  # Units enabled before delayed_job.target existed are linked into multi-user.target;
+  # reenable moves the link to the target their [Install] now names.
+  - name: Link delayed_job services into delayed_job.target
+    become: true
+    command: systemctl reenable delayed_job_{{ item }}{{ loop_index }}.service
+    args:
+      removes: /etc/systemd/system/multi-user.target.wants/delayed_job_{{ item }}{{ loop_index }}.service
+    loop: "{{ job_queues }}"
+    loop_control:
+      loop_var: item
+      index_var: loop_index
+
+  - name: Find installed delayed_job services
+    find:
+      paths: /etc/systemd/system
+      patterns: "delayed_job_*.service"
+    register: installed_delayed_job_units
+
+  # Unit names carry the queue's index, so a removed or reordered queue leaves units that
+  # would keep running the old release outside delayed_job.target.
+  - name: Stop and disable delayed_job services job_queues no longer defines
+    become: true
+    systemd:
+      name: "{{ item }}"
+      state: stopped
+      enabled: no
+    loop: "{{ installed_delayed_job_units.files | map(attribute='path') | map('basename') | difference(delayed_job_units) }}"
+
+  - name: Remove delayed_job services job_queues no longer defines
+    become: true
+    file:
+      path: /etc/systemd/system/{{ item }}
+      state: absent
+    loop: "{{ installed_delayed_job_units.files | map(attribute='path') | map('basename') | difference(delayed_job_units) }}"
+
+  - name: Enable systemd delayed_job target
+    become: true
+    systemd:
+      name: delayed_job.target
+      daemon_reload: true
+      enabled: yes
 

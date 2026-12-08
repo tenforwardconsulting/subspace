@@ -203,7 +203,7 @@ class Subspace::Cli
         --provision           bootstrap and provision the new server(s) (re-runnable)
         --copy-db             open the maintenance window and copy the database across (workhorse only)
         --cutover             move traffic to the new server(s) and end the maintenance window (if any)
-        --stop                stop the old servers without destroying them (oxenwagen only)
+        --stop                stop the old servers without destroying them
         --finalize            destroy the old server(s)
         --status              where is this upgrade, and what is next?
         --abort               before a cutover: destroy the new server(s) and forget the upgrade
@@ -225,7 +225,7 @@ class Subspace::Cli
       c.option '--provision', 'Bootstrap and provision the new server(s) (re-runnable)'
       c.option '--copy-db', 'Open the maintenance window and copy the database to the new server (workhorse only)'
       c.option '--cutover', 'Move traffic to the new server(s) and end the maintenance window (if any)'
-      c.option '--stop', 'Stop the old servers without destroying them (oxenwagen only)'
+      c.option '--stop', 'Stop the old servers without destroying them'
       c.option '--finalize', 'Destroy the old server(s)'
       c.option '--abort', 'Destroy the new server(s) (only before a cutover)'
       c.option '--close-instance-ssh', 'Close the temporary ssh path between the servers (workhorse only)'
