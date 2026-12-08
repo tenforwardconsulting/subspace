@@ -33,3 +33,7 @@ resource "aws_security_group" "production-redis" {
     security_groups = [aws_security_group.production-webservers.id, aws_security_group.production-workers.id]
   }
 }
+
+output "redis_nodes" {
+  value = aws_elasticache_cluster.redis[*].cache_nodes
+}

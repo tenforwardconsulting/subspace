@@ -119,6 +119,14 @@ describe Subspace::Upgrade::Workhorse do
     end
   end
 
+  describe "#migration_instructions" do
+    let(:instructions) { subject.send(:migration_instructions) }
+
+    it "tells the operator to upgrade providers on init" do
+      expect(instructions).to include "terraform init -upgrade"
+    end
+  end
+
   describe "#stop" do
     it "says workhorse goes straight to --finalize" do
       expect { subject.stop }.to raise_error SystemExit, /straight from --cutover to --finalize/

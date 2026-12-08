@@ -67,7 +67,3 @@ output "lb_http_arn" {
 output "tls_http_arn" {
   value = aws_lb_listener.tls[0].arn
 }
-
-output "redis_nodes" {
-  value = aws_elasticache_cluster.redis[*].cache_nodes
-}

@@ -111,7 +111,7 @@ module Subspace
               1. Re-vendor the module:
                    subspace upgrade #{env} --revendor       # copies the module from subspace #{Subspace::VERSION}, keeps a .bak
               2. Install the vendored module:
-                   terraform init
+                   terraform init -upgrade
               3. In #{config.path} replace
                    instance_ami = "ami-0abc..."
                    instance_type = "t3.medium"

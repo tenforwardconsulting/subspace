@@ -72,6 +72,10 @@ variable "snapshot_identifier" {
   type    = string
   default = null
 }
+variable "copy_tags_to_snapshot" {
+  type    = bool
+  default = false
+}
 
 # role.tf
 variable "delegated_access_account_id" {

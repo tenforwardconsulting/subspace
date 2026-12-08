@@ -1533,7 +1533,7 @@ describe Subspace::Upgrade::Oxenwagen do
           to   = module.oxenwagen.aws_lb_target_group_attachment.web["2"]
         }
 
-        Then `subspace upgrade production --revendor`, `terraform init`, and
+        Then `subspace upgrade production --revendor`, `terraform init -upgrade`, and
         `subspace upgrade production --migrate` again to apply them.
       TEXT
     end
@@ -1631,7 +1631,7 @@ describe Subspace::Upgrade::Oxenwagen do
       it "tells the operator to re-vendor before applying" do
         subject.migrate
 
-        expect(output).to include "Then `subspace upgrade production --revendor`, `terraform init`, and"
+        expect(output).to include "Then `subspace upgrade production --revendor`, `terraform init -upgrade`, and"
       end
     end
 
@@ -1753,6 +1753,10 @@ describe Subspace::Upgrade::Oxenwagen do
     it "puts --migrate before --revendor", :aggregate_failures do
       expect(instructions.index("--migrate")).to be < instructions.index("--revendor")
       expect(instructions).to include "Delete the moved blocks"
+    end
+
+    it "tells the operator to upgrade providers on init" do
+      expect(instructions).to include "terraform init -upgrade"
     end
   end
 
