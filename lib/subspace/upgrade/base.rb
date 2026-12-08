@@ -1,5 +1,7 @@
 require 'ipaddr'
 require 'net/http'
+require 'tempfile'
+require 'subspace/upgrade/module_history'
 require 'subspace/upgrade/base/checks'
 module Subspace
   module Upgrade
@@ -14,6 +16,7 @@ module Subspace
         check: :check,
         status: :status,
         revendor: :revendor,
+        own: :own,
         migrate: :migrate,
         init: :init,
         launch: :launch,
@@ -41,10 +44,16 @@ module Subspace
         check!
         check_remote_storage!
         check_tailscale!
+        module_files_table.each { |line| say line }
         say "#{env} is on the #{template} module from subspace #{manifest["version"]} and ready for `subspace upgrade`."
       end
 
       def status
+        if manifest&.key?("files")
+          module_files_table.each { |line| say line }
+          say ""
+        end
+
         unless State.exist? env
           say "No upgrade in progress for #{env}.  Start one with `subspace upgrade #{env} --init`."
           return
@@ -79,35 +88,47 @@ module Subspace
         if State.exist? env
           abort "An upgrade of #{env} is under way (#{State.path_for env}).  Finish or --abort it before re-vendoring."
         end
-        modified = locally_modified_files
-        unless modified.empty?
-          abort <<~EOS
-            #{module_dir} has been modified locally since subspace #{manifest["version"]} vendored it:
-              #{modified.join("\n  ")}
-            Re-vendoring would throw those changes away.  Keep what you need elsewhere, delete
-            #{File.join module_dir, ModuleManifest::FILENAME}, then re-run.
-          EOS
-        end
         update_gitignore!
         first_vendor = manifest.nil?
 
-        backup = "#{module_dir}.bak"
-        if Dir.exist? module_dir
-          FileUtils.rm_rf backup
-          FileUtils.mv module_dir, backup
-          say "Moved the old module to #{backup}"
-        else
+        if first_vendor
+          if Dir.exist? module_dir
+            abort "#{module_dir} exists but has no #{ModuleManifest::FILENAME}, so subspace can't tell which of its files are yours.  Move it aside, then re-run."
+          end
           FileUtils.mkdir_p File.dirname(module_dir)
+          say "Copying the #{template} module from subspace #{Subspace::VERSION} into #{module_dir}"
+          ModuleManifest.vendor template, module_dir
+        else
+          check_module_version!
+          check_module_files!
+          say "Updating #{module_dir} to subspace #{Subspace::VERSION}'s #{template} module"
+          update_module_files!
+          module_files_table.each { |line| say line }
         end
-
-        say "Copying the #{template} module from subspace #{Subspace::VERSION} into #{module_dir}"
-        ModuleManifest.vendor template, module_dir
         config.module_source = "./modules/#{template}"
         config.save
 
         return unless first_vendor
         say ""
         say migration_instructions
+      end
+
+      def own
+        check_module_version!
+        file = options.own
+        bundled = ModuleManifest.checksums(ModuleManifest.bundled_dir(template))[file]
+        entry = manifest["files"][file]
+        if entry.nil? && bundled.nil? && !File.exist?(File.join(module_dir, file))
+          abort "#{file} is not in #{module_dir}, its #{ModuleManifest::FILENAME}, or subspace's #{template} module."
+        end
+
+        manifest["files"][file] = if entry.nil? || entry["owned"]
+          { "base" => bundled, "owned" => true }.compact
+        else
+          entry.merge("owned" => true)
+        end
+        ModuleManifest.write module_dir, manifest
+        say "#{file} is #{ModuleManifest.statuses(template, module_dir)[file]}."
       end
 
       def terraform
@@ -123,6 +144,57 @@ module Subspace
       end
 
       def say_status_notes
+      end
+
+      def update_module_files!
+        files = manifest["files"]
+        bundled = ModuleManifest.checksums ModuleManifest.bundled_dir(template)
+        ModuleManifest.statuses(template, module_dir).each do |file, status|
+          if status == :managed && files[file].nil?
+            files[file] = { "base" => bundled[file] }
+          elsif status == :managed && files[file]["base"] != bundled[file]
+            FileUtils.cp File.join(ModuleManifest.bundled_dir(template), file), File.join(module_dir, file)
+            files[file] = { "base" => bundled[file] }
+            say "  updated #{file}"
+          elsif status == :owned_upstream_changed
+            say ""
+            say "#{file} is yours and subspace's copy has changed.  Bring across what you need, then `subspace upgrade #{env} --own #{file}`:"
+            say upstream_diff(file, files[file]["base"], bundled[file])
+          end
+        end
+        files.reject! { |file, entry| !entry["owned"] && !File.exist?(File.join(module_dir, file)) }
+        ModuleManifest.write module_dir, manifest.merge("version" => Subspace::VERSION)
+      end
+
+      def upstream_diff(file, base, bundled_sha)
+        Tempfile.create "module-base" do |old|
+          if base
+            content = ModuleHistory.content template, base
+            abort "#{file}'s base #{base} is not in subspace's #{template} module history." if content.nil?
+            old.write content
+            old.flush
+          end
+          IO.popen(["diff", "-u", "--label", "a/#{file}", "--label", "b/#{file}",
+            base ? old.path : File::NULL,
+            bundled_sha ? File.join(ModuleManifest.bundled_dir(template), file) : File::NULL], &:read)
+        end
+      end
+
+      def module_files_table
+        ["Module files (#{module_dir}):"] + ModuleManifest.statuses(template, module_dir).map do |file, status|
+          "  #{file.ljust 28} #{status.to_s.ljust 24} #{module_file_note file, status}".rstrip
+        end
+      end
+
+      def module_file_note(file, status)
+        missing = "no file" if %i[owned owned_upstream_changed].include?(status) && !File.exist?(File.join(module_dir, file))
+        action = {
+          drifted: "restore it, or --own #{file}",
+          owned_upstream_changed: "--revendor shows the change; --own #{file} once it's brought across",
+          upstream_added: "copy it in to take it, or --own #{file} to decline it",
+          upstream_removed: "delete it to drop it, or --own #{file} to keep it",
+        }[status]
+        [missing, action].compact.join ", "
       end
 
       # Save main.tf and apply, but only if the plan does exactly what this phase expects.
@@ -368,12 +440,6 @@ module Subspace
         ansible_playbook File.join(playbook_dir, "#{name}.yml"),
           "--limit", Array(hosts).join(","),
           "-e", extra_vars.to_json
-      end
-
-      def locally_modified_files
-        return [] if manifest.nil?
-
-        ModuleManifest.modified_files module_dir
       end
     end
   end

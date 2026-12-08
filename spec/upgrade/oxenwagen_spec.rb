@@ -1313,9 +1313,8 @@ describe Subspace::Upgrade::Oxenwagen do
     let(:worker_tf) { old_worker_tf }
 
     before do
-      FileUtils.mkdir_p "config/subspace/terraform/production/modules/oxenwagen"
-      File.write "config/subspace/terraform/production/modules/oxenwagen/module.yml",
-        YAML.dump("template" => "oxenwagen", "version" => Subspace::VERSION)
+      FileUtils.mkdir_p "config/subspace/terraform/production/modules"
+      Subspace::Upgrade::ModuleManifest.vendor "oxenwagen", "config/subspace/terraform/production/modules/oxenwagen"
       allow(subject).to receive(:check_remote_storage!)
       allow(subject).to receive(:check_tailscale!)
     end
@@ -1379,7 +1378,6 @@ describe Subspace::Upgrade::Oxenwagen do
 
     context "when main.tf has been converted" do
       before do
-        allow(subject).to receive(:locally_modified_files).and_return []
         allow(subject).to receive(:update_gitignore!)
         allow(Subspace::Upgrade::ModuleManifest).to receive(:vendor)
       end
@@ -1542,6 +1540,8 @@ describe Subspace::Upgrade::Oxenwagen do
       allow(subject).to receive(:say) { |message| said << message }
       allow(subject).to receive(:check_module_version!)
       allow(subject).to receive(:check_module_variables!)
+      allow(subject).to receive(:check_clean_plan!)
+      allow(subject).to receive(:check_module_files!)
       allow(subject).to receive(:apply!)
       allow(terraform).to receive(:resources).and_return resources
       allow(terraform).to receive(:state_list).and_return state_list
@@ -1633,6 +1633,15 @@ describe Subspace::Upgrade::Oxenwagen do
 
         expect(output).to include "Then `subspace upgrade production --revendor`, `terraform init -upgrade`, and"
       end
+
+      context "when the plan is not clean" do
+        before { allow(subject).to receive(:check_clean_plan!).and_raise SystemExit }
+
+        it "prints nothing", :aggregate_failures do
+          expect { subject.migrate }.to raise_error SystemExit
+          expect(said).to eq []
+        end
+      end
     end
 
     context "with web_instances pasted but no lb_instances" do
@@ -1698,6 +1707,15 @@ describe Subspace::Upgrade::Oxenwagen do
         expect(output).to include "Delete the moved blocks from config/subspace/terraform/production/main.tf"
       end
 
+      context "when a module file has drifted" do
+        before { allow(subject).to receive(:check_module_files!).and_raise SystemExit }
+
+        it "applies nothing", :aggregate_failures do
+          expect { subject.migrate }.to raise_error SystemExit
+          expect(subject).not_to have_received :apply!
+        end
+      end
+
       context "when nothing is keyed by count" do
         let(:state_list) do
           %w[
@@ -1757,6 +1775,10 @@ describe Subspace::Upgrade::Oxenwagen do
 
     it "tells the operator to upgrade providers on init" do
       expect(instructions).to include "terraform init -upgrade"
+    end
+
+    it "doesn't promise a .bak" do
+      expect(instructions).not_to include ".bak"
     end
   end
 

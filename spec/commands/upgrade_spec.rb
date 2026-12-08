@@ -2,7 +2,7 @@ require 'spec_helper'
 require 'subspace/commands/upgrade'
 
 describe Subspace::Commands::Upgrade do
-  let(:strategy) { double status: nil, cutover: nil, abort_upgrade: nil, migrate: nil }
+  let(:strategy) { double status: nil, cutover: nil, abort_upgrade: nil, migrate: nil, own: nil }
   let(:options) { Commander::Command::Options.new }
 
   before do
@@ -30,6 +30,13 @@ describe Subspace::Commands::Upgrade do
     described_class.new ["production"], options
 
     expect(strategy).to have_received :migrate
+  end
+
+  it "dispatches --own to the strategy" do
+    options.own = "a.tf"
+    described_class.new ["production"], options
+
+    expect(strategy).to have_received :own
   end
 
   it "shows the status when no phase is given" do
