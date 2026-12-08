@@ -47,9 +47,11 @@ module Subspace
       def migrate
         if converted?
           check_module_version!
+          check_module_files!
           check_module_variables!
           apply_moves!
         else
+          check_clean_plan!
           print_migration!
         end
       end

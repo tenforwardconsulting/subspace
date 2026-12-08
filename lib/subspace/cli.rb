@@ -208,11 +208,16 @@ class Subspace::Cli
         --status              where is this upgrade, and what is next?
         --abort               before a cutover: destroy the new server(s) and forget the upgrade
         --close-instance-ssh  close the ssh path between the servers that --launch opens (workhorse only)
+
+        Not a phase:
+
+        --own FILE            take over a module file: --revendor keeps it and shows upstream changes as a diff
         EOS
       c.example 'check whether production can be upgraded', 'subspace upgrade production --check'
       c.example 'build the replacement server', 'subspace upgrade production --launch --ubuntu-release resolute'
       c.option '--check', 'Verify this environment is upgradeable and stop'
       c.option '--revendor', 'Re-vendor the terraform module and print the migration steps'
+      c.option '--own FILE', 'Mark a module file as yours: --revendor keeps it and shows upstream changes as a diff'
       c.option '--migrate', 'Convert an existing oxenwagen environment to instance slots'
       c.option '--init', 'Record the start of an upgrade in upgrade.yml'
       c.option '--status', 'Report the phase of the upgrade and the next step'

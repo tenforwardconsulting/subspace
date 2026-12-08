@@ -167,7 +167,7 @@ module Subspace
                    subspace upgrade #{env} --migrate
               2. Paste them into #{config.path} as it says.
               3. Re-vendor and install the module:
-                   subspace upgrade #{env} --revendor   # copies the module from subspace #{Subspace::VERSION}, keeps a .bak
+                   subspace upgrade #{env} --revendor   # copies the module from subspace #{Subspace::VERSION}
                    terraform init -upgrade
               4. Apply the moves in one reviewed plan that must change no resource:
                    subspace upgrade #{env} --migrate

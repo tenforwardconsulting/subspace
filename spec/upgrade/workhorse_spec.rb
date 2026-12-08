@@ -125,6 +125,10 @@ describe Subspace::Upgrade::Workhorse do
     it "tells the operator to upgrade providers on init" do
       expect(instructions).to include "terraform init -upgrade"
     end
+
+    it "doesn't promise a .bak" do
+      expect(instructions).not_to include ".bak"
+    end
   end
 
   describe "#stop" do

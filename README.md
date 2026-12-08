@@ -179,6 +179,12 @@ state, so there is no undo: fix forward, or sort it out by hand.
 Every step applies a reviewed terraform plan, and `apply!` refuses any plan that touches an
 address the step did not ask for.
 
+`--revendor` updates the vendored module file by file, using `module.yml` to know which files
+are subspace's.  To customize one, edit it and run `subspace upgrade <env> --own <file>`:
+`--revendor` then leaves it alone and prints upstream changes to it as a diff.  `--check` and
+every phase refuse while a file subspace manages has been edited, and `--status` lists every
+file's state.
+
 #### Workhorse
 
 Older workhorse environments get printed migration instructions;
