@@ -172,6 +172,9 @@ module Subspace
               4. Apply the moves in one reviewed plan that must change no resource:
                    subspace upgrade #{env} --migrate
               5. Delete the moved blocks and commit the config diff.
+
+            Or paste this into a Claude session to have it walk you through the migration:
+              Follow #{MIGRATION_SKILL}
           EOS
         end
       end

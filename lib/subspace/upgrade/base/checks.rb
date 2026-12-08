@@ -26,7 +26,12 @@ module Subspace
           end
 
           unless manifest.key? "files"
-            abort "#{File.join module_dir, ModuleManifest::FILENAME} predates per-file module management, so subspace can't tell which files are yours."
+            abort <<~EOS
+              #{File.join module_dir, ModuleManifest::FILENAME} predates per-file module management, so subspace can't tell which files are yours.
+
+              Paste this into a Claude session to have it walk you through moving #{env} onto a vendored module:
+                Follow #{MIGRATION_SKILL}
+            EOS
           end
         end
 
@@ -189,11 +194,12 @@ module Subspace
           when 0 then nil
           when 2
             abort <<~EOS
-              `terraform plan` for #{env} is not empty.  An upgrade started from a dirty plan
+
+              subspace: `terraform plan` for #{env} is not empty.  An upgrade started from a dirty plan
               inherits whatever drift is already there.  Reconcile it first.
             EOS
           else
-            abort "`terraform plan` for #{env} failed (exit #{status})."
+            abort "\nsubspace: `terraform plan` for #{env} failed (exit #{status})."
           end
         end
       end

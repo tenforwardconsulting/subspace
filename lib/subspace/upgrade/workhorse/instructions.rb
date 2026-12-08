@@ -113,19 +113,20 @@ module Subspace
               2. Install the vendored module:
                    terraform init -upgrade
               3. In #{config.path} replace
-                   instance_ami = "ami-0abc..."
-                   instance_type = "t3.medium"
-                   instance_hostname = "#{env}-app1"
-                   instance_volume_size = 20
+                   instance_ami = <your current instance_ami>
+                   instance_type = <your current instance_type>
+                   instance_hostname = <your current instance_hostname>
+                   instance_volume_size = <your current instance_volume_size>
                  with
                    instances = {
                      "1" = {
-                       hostname      = "#{env}-app1"
-                       ami           = "ami-0abc..."
-                       instance_type = "t3.medium"
-                       volume_size   = 20
+                       hostname      = <your current instance_hostname>
+                       ami           = <your current instance_ami>
+                       instance_type = <your current instance_type>
+                       volume_size   = <your current instance_volume_size>
                      }
                    }
+                 Keep every value as it is today; only the format changes.
                    active_instance = "1"
               4. Re-export the module's outputs at the root of that same file, so
                  `terraform output` can see them:
@@ -137,6 +138,9 @@ module Subspace
                    terraform state mv 'module.#{config.module_name}.aws_instance.single' 'module.#{config.module_name}.aws_instance.single["1"]'
               6. terraform plan   # MUST show "No changes".  If it shows a replacement, stop
                                   # and ask -- do not apply.
+
+            Or paste this into a Claude session to have it walk you through the migration:
+              Follow #{MIGRATION_SKILL}
           EOS
         end
       end
