@@ -91,6 +91,27 @@
           {{ populated_tables.stdout }} tables.  Pass --force to overwrite it.
       when: not (db_copy_force | bool or db_copy_overwrite | bool)
 
+# The destination usually holds a schema from the deploy's migrations, whose constraint names
+# can differ from the source's, so pg_restore --clean cannot reliably drop it.
+- name: Recreate the destination database empty
+  hosts: "{{ db_copy_destination }}"
+  gather_facts: false
+  become: true
+  become_user: postgres
+  tasks:
+    - name: Drop the database
+      postgresql_db:
+        name: "{{ database_name }}"
+        state: absent
+        force: true
+
+    - name: Create the database
+      postgresql_db:
+        name: "{{ database_name }}"
+        owner: "{{ database_user }}"
+        template: template1
+        state: present
+
 - name: Stream the database across
   hosts: "{{ db_copy_source }}"
   gather_facts: false
@@ -110,7 +131,7 @@
         set -o pipefail &&
         sudo -u postgres pg_dump -Fc --no-acl {{ database_name }}
         | ssh {{ ssh_options }} {{ destination.ansible_user }}@{{ db_copy_destination_ip }}
-        'sudo -u postgres pg_restore --clean --if-exists --no-acl -d {{ destination.database_name }}'
+        'sudo -u postgres pg_restore --no-acl -d {{ destination.database_name }}'
       args:
         executable: /bin/bash
 
