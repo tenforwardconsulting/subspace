@@ -1,0 +1,27 @@
+---
+# The source's schema and migration history, so the deploy runs no migrations and
+# --copy-db's pg_restore --clean finds the objects it drops under the same names.
+- name: Copy the schema across
+  hosts: "{{ db_copy_source }}"
+  gather_facts: false
+  vars:
+    destination: "{{ hostvars[db_copy_destination] }}"
+    ssh_options: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+  tasks:
+    - name: Dump and restore the schema directly between the instances
+      shell: >-
+        set -o pipefail &&
+        sudo -u postgres pg_dump -Fc --no-acl --schema-only {{ database_name }}
+        | ssh {{ ssh_options }} {{ destination.ansible_user }}@{{ db_copy_destination_ip }}
+        'sudo -u postgres pg_restore --clean --if-exists --no-acl -d {{ destination.database_name }}'
+      args:
+        executable: /bin/bash
+
+    - name: Copy the migration history
+      shell: >-
+        set -o pipefail &&
+        sudo -u postgres pg_dump -Fc --no-acl --data-only -t schema_migrations -t ar_internal_metadata {{ database_name }}
+        | ssh {{ ssh_options }} {{ destination.ansible_user }}@{{ db_copy_destination_ip }}
+        'sudo -u postgres pg_restore --no-acl -d {{ destination.database_name }}'
+      args:
+        executable: /bin/bash
