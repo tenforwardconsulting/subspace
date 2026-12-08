@@ -62,6 +62,27 @@ describe Subspace::Commands::DbCopy do
     end
   end
 
+  context "with schema_only" do
+    it "runs the schema playbook with the same extra vars", :aggregate_failures do
+      args = nil
+      allow_any_instance_of(described_class).to receive(:ansible_playbook) { |_, *a| args = a }
+
+      described_class.new %w[production-app1 production-app2], options, schema_only: true
+
+      expect(args[0]).to match(%r{ansible/playbooks/db_schema_copy\.yml\z})
+      expect(args[1]).to eq "-e"
+      expect(JSON.parse(args[2])).to eq(
+        "db_copy_source" => "production-app1",
+        "db_copy_destination" => "production-app2",
+        "db_copy_force" => false,
+        "db_copy_overwrite" => false,
+        "db_copy_destination_ip" => "10.0.1.2",
+        "ansible_ssh_extra_args" => "-o ForwardAgent=yes",
+        "ansible_control_path" => "/tmp/subspace-dbcopy-%%h-%%p-%%r"
+      )
+    end
+  end
+
   it "forwards the key through the agent with mitogen disabled, then puts both back", :aggregate_failures do
     was = ENV["DISABLE_MITOGEN"]
     mitogen = nil

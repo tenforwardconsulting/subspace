@@ -48,6 +48,8 @@ module Subspace
               #{state["to_hostname"]} is provisioned at #{inventory.hosts[state["to_hostname"]]&.vars&.dig("ansible_host")} (#{state["to_ami"]}#{", ubuntu #{state["ubuntu_release"]}" if state["ubuntu_release"]}).
 
                 1. bundle exec cap #{env}_upgrade deploy
+                   Don't push to the branch #{env} deploys from until --copy-db is done, so #{state["to_hostname"]}
+                   stays on the commit #{state["from_hostname"]} runs (--copy-db refuses if they differ)
                 2. Verify the app: ssh in, check the logs, and browse https://#{to_public_ip}/ (expect a
                    certificate warning), or map your domain to it in /etc/hosts for a faithful test
                 3. subspace upgrade #{env} --copy-db

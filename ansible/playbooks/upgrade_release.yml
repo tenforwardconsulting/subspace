@@ -1,6 +1,6 @@
 ---
-# Every server has to be on the same release.  During the overlap a user can get a page
-# from one server and fingerprinted assets from another, which 404s if the manifests differ.
+# Every server has to be on the same release.  Oxenwagen serves pages and assets from both
+# sets during the overlap; workhorse needs both schemas built by the same migrations.
 - name: Compare the deployed release across hosts
   hosts: "{{ upgrade_hosts }}"
   gather_facts: false
@@ -17,5 +17,4 @@
           {{ inventory_hostname }} is on release {{ revision.stdout | trim }} but
           {{ ansible_play_hosts[0] }} is on
           {{ hostvars[ansible_play_hosts[0]].revision.stdout | trim }}.  Deploy the same commit
-          to every server before cutting over, or users will get asset 404s during the
-          overlap.
+          to every server.

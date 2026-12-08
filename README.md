@@ -199,7 +199,7 @@ locally - a dump nobody has restored isn't a backup.
     subspace upgrade <env> --launch --ubuntu-release <release>  # build the new server in terraform
                                               # put a fresh tailscale_auth_key in the vault
     subspace upgrade <env> --provision        # bootstrap/provision it and join the tailnet, re-run until it succeeds
-    bundle exec cap <env>_upgrade deploy      # deploy then verify it by hand
+    bundle exec cap <env>_upgrade deploy      # deploy the commit the old server runs, then verify it by hand; don't push to the deploy branch until --copy-db is done
     subspace upgrade <env> --copy-db          # maintenance window opens: copy the db across
                                               # then verify the new server on its own IP
     subspace upgrade <env> --cutover          # move the elastic IP, window closes

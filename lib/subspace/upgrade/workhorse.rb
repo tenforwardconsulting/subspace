@@ -60,12 +60,14 @@ module Subspace
       def provision
         state.require_phase! "launched", "prepared"
         check!
+        open_instance_ssh! unless config.allow_instance_ssh
 
         # A new server's ubuntu user accepts only subspace.pem until it is on the tailnet.
         with_key_in_agent do
           Subspace::Commands::Bootstrap.new [state["to_hostname"]], options
           copy_letsencrypt!
           provision! state["to_hostname"]
+          copy_schema! state["from_hostname"], state["to_hostname"]
           mask_cron! state["to_hostname"]
           join_tailnet! state["to_hostname"]
         end
@@ -83,6 +85,7 @@ module Subspace
         state.require_phase! "prepared"
         check!
         verify_deployed! state["to_hostname"]
+        check_same_release!
         record_site_response!
 
         # --launch opened it; this only covers someone having closed it by hand since.
@@ -348,6 +351,18 @@ module Subspace
 
       def check_db_copy!(source, destination, overwrite:)
         Subspace::Commands::DbCopy.new [source, destination], options, overwrite: overwrite, check_only: true
+      end
+
+      def copy_schema!(source, destination)
+        Subspace::Commands::DbCopy.new [source, destination], options, schema_only: true
+      end
+
+      def check_same_release!
+        hosts = [state["from_hostname"], state["to_hostname"]]
+        return if playbook "upgrade_release", hosts, upgrade_hosts: hosts.join(",")
+
+        abort "#{state["from_hostname"]} and #{state["to_hostname"]} are not on the same release, so their schemas may differ.  " \
+              "Deploy the newer of the two commits with both bundle exec cap #{env} deploy and bundle exec cap #{env}_upgrade deploy."
       end
 
       def maintenance_mode!(on_or_off, hostname)

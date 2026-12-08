@@ -64,6 +64,7 @@ describe Subspace::Upgrade::Workhorse do
     allow(subject).to receive(:open_instance_ssh!)
     allow(subject).to receive(:close_instance_ssh)
     allow(subject).to receive(:check_db_copy!)
+    allow(subject).to receive(:check_same_release!)
     allow(subject).to receive(:db_copy!)
     allow(subject).to receive(:next_step_for)
   end
@@ -427,20 +428,23 @@ describe Subspace::Upgrade::Workhorse do
       allow(Subspace::Commands::Bootstrap).to receive(:new)
       allow(subject).to receive(:copy_letsencrypt!)
       allow(subject).to receive(:provision!)
+      allow(subject).to receive(:copy_schema!)
       allow(subject).to receive(:mask_cron!)
       allow(subject).to receive(:join_tailnet!)
       allow(subject).to receive(:write_capistrano_stage!)
       allow(subject).to receive(:with_key_in_agent).and_yield
     end
 
-    it "provisions and joins the tailnet with subspace.pem in the ssh agent", :aggregate_failures do
+    it "provisions, copies the schema and joins the tailnet with subspace.pem in the ssh agent", :aggregate_failures do
       in_agent = false
       allow(subject).to receive(:with_key_in_agent) { |&block| in_agent = true; block.call; in_agent = false }
       allow(subject).to receive(:provision!) { expect(in_agent).to be true }
+      allow(subject).to receive(:copy_schema!) { expect(in_agent).to be true }
       allow(subject).to receive(:join_tailnet!) { expect(in_agent).to be true }
 
       subject.provision
 
+      expect(subject).to have_received(:copy_schema!)
       expect(subject).to have_received(:join_tailnet!)
     end
 
@@ -455,6 +459,55 @@ describe Subspace::Upgrade::Workhorse do
 
       expect(subject).to have_received(:provision!).with("production-app2").ordered
       expect(subject).to have_received(:mask_cron!).with("production-app2").ordered
+    end
+
+    it "copies the old server's schema once provisioned, before masking cron", :aggregate_failures do
+      subject.provision
+
+      expect(subject).to have_received(:provision!).with("production-app2").ordered
+      expect(subject).to have_received(:copy_schema!).with("production-app1", "production-app2").ordered
+      expect(subject).to have_received(:mask_cron!).with("production-app2").ordered
+    end
+
+    it "opens ssh between the servers before copying the schema when it has been closed since --launch", :aggregate_failures do
+      subject.provision
+
+      expect(subject).to have_received(:open_instance_ssh!).ordered
+      expect(subject).to have_received(:copy_schema!).ordered
+    end
+
+    context "when --launch left ssh between the servers open" do
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+            aws_region = "us-west-2"
+
+            instances = {
+              "1" = {
+                hostname      = "production-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+              "2" = {
+                hostname      = "production-app2"
+                ami           = "ami-0def"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = true
+          }
+        HCL
+      end
+
+      it "copies the schema without an apply" do
+        subject.provision
+
+        expect(subject).not_to have_received :open_instance_ssh!
+      end
     end
 
     it "joins the tailnet before writing the stage, so the stage gets the tailscale address", :aggregate_failures do
@@ -474,14 +527,34 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when the schema copy fails" do
+      before { allow(subject).to receive(:copy_schema!) { abort "db_copy from production-app1 to production-app2 failed." } }
+
+      it "stays launched, so it can be run again", :aggregate_failures do
+        expect { subject.provision }.to raise_error SystemExit
+        expect(reread_phase).to eq "launched"
+      end
+    end
+
     context "when already prepared" do
       before { Subspace::Upgrade::State.read("production").tap { |state| state["phase"] = "prepared" }.save }
 
-      it "provisions again" do
+      it "provisions and copies the schema again", :aggregate_failures do
         subject.provision
 
         expect(subject).to have_received(:provision!).with("production-app2")
+        expect(subject).to have_received(:copy_schema!).with("production-app1", "production-app2")
       end
+    end
+  end
+
+  describe "#copy_schema!" do
+    it "copies with DbCopy in schema-only mode" do
+      allow(Subspace::Commands::DbCopy).to receive(:new)
+
+      subject.send :copy_schema!, "production-app1", "production-app2"
+
+      expect(Subspace::Commands::DbCopy).to have_received(:new).with(["production-app1", "production-app2"], options, schema_only: true)
     end
   end
 
@@ -1048,6 +1121,10 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject.send(:next_step_for, "copied")).to include "Don't deploy to production_upgrade until --cutover"
     end
 
+    it "tells the operator not to push to the deploy branch until --copy-db once prepared" do
+      expect(subject.send(:next_step_for, "prepared")).to include "Don't push to the branch production deploys from until --copy-db is done"
+    end
+
     it "says nothing about redis after the copy" do
       expect(subject.send(:next_step_for, "copied")).not_to include "Redis is not copied"
     end
@@ -1217,6 +1294,37 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject).to have_received(:record_site_response!).ordered
       expect(subject).to have_received(:check_db_copy!).ordered
       expect(subject).to have_received(:maintenance_mode!).with(:on, "production-app1").ordered
+    end
+
+    it "checks the servers are on the same release before checking the copy or opening the window", :aggregate_failures do
+      subject.copy_db
+
+      expect(subject).to have_received(:verify_deployed!).ordered
+      expect(subject).to have_received(:check_same_release!).ordered
+      expect(subject).to have_received(:record_site_response!).ordered
+      expect(subject).to have_received(:check_db_copy!).ordered
+      expect(subject).to have_received(:maintenance_mode!).with(:on, "production-app1").ordered
+    end
+
+    context "when the servers are on different releases" do
+      before do
+        allow(subject).to receive(:check_same_release!).and_call_original
+        allow(subject).to receive(:playbook).with("upgrade_release", any_args).and_return false
+      end
+
+      it "aborts before opening the window, telling the operator to deploy one commit to both stages", :aggregate_failures do
+        expect { subject.copy_db }
+          .to raise_error SystemExit, /same release.*newer of the two commits with both bundle exec cap production deploy and bundle exec cap production_upgrade deploy/
+        expect(subject).not_to have_received :maintenance_mode!
+        expect(subject).not_to have_received :check_db_copy!
+        expect(Subspace::Upgrade::State.read("production")["window_open"]).to be_nil
+      end
+
+      it "compares the old and new servers" do
+        expect { subject.copy_db }.to raise_error SystemExit
+
+        expect(subject).to have_received(:playbook).with("upgrade_release", %w[production-app1 production-app2], upgrade_hosts: "production-app1,production-app2")
+      end
     end
 
     it "checks the copy, which reports the database size, before asking to open the window", :aggregate_failures do
