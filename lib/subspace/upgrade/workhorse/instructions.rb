@@ -84,8 +84,22 @@ module Subspace
           when "cutover"
             <<~EOS
               #{state["to_hostname"]} is live on the elastic IP, and #{base_stage_path} now deploys to it.
-              #{state["from_hostname"]} is still running with the data it had at cutover -- leave it
-              up as long as you like.
+              #{state["from_hostname"]} is still running with the data it had at cutover.
+              #{redis_drain_note([state["from_hostname"]]) if runs_redis?}
+                subspace upgrade #{env} --stop        # dump #{state["from_hostname"]}'s database and stop it, so anything still using it breaks now
+            EOS
+          when "stopping"
+            <<~EOS
+              A previous --stop did not finish.  #{state["from_hostname"]} may already be stopped.
+              Its database was dumped to #{state["backup_path"]}.
+
+                subspace upgrade #{env} --stop        # finish stopping #{state["from_hostname"]}
+            EOS
+          when "stopped"
+            <<~EOS
+              #{state["from_hostname"]} is stopped but not destroyed, and its database was dumped to
+              #{state["backup_path"]}.  Check that #{env} still works and that jobs still run; if anything
+              broke, start #{state["from_hostname"]} again from the AWS console.
 
                 subspace upgrade #{env} --finalize    # destroy #{state["from_hostname"]} for good
             EOS

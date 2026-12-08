@@ -606,7 +606,7 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
-    %w[launching launched prepared copied cutting_over cutover aborting].each do |phase|
+    %w[launching launched prepared copied cutting_over cutover stopping stopped aborting].each do |phase|
       context "when #{phase}" do
         before { Subspace::Upgrade::State.create("production", "phase" => phase).save }
 

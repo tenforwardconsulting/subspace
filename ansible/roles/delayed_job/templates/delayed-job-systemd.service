@@ -1,6 +1,7 @@
 [Unit]
 Description=Start delayed_job_{{job_queue}}{{loop_index}} instance
 After=syslog.target network.target
+PartOf=delayed_job.target
 
 [Service]
 Type=forking
@@ -30,4 +31,4 @@ StandardError=syslog
 SyslogIdentifier=delayed_job
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=delayed_job.target

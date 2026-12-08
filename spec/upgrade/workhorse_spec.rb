@@ -67,6 +67,8 @@ describe Subspace::Upgrade::Workhorse do
     allow(subject).to receive(:check_same_release!)
     allow(subject).to receive(:db_copy!)
     allow(subject).to receive(:next_step_for)
+    allow(subject).to receive(:record_worker_units!)
+    allow(subject).to receive(:warn_missing_workers!)
   end
 
   def reread_phase
@@ -133,8 +135,123 @@ describe Subspace::Upgrade::Workhorse do
   end
 
   describe "#stop" do
-    it "says workhorse goes straight to --finalize" do
-      expect { subject.stop }.to raise_error SystemExit, /straight from --cutover to --finalize/
+    before do
+      Subspace::Upgrade::State.read("production").tap do |state|
+        state["phase"] = "cutover"
+        state["from_slot"] = "1"
+      end.save
+      allow(subject).to receive(:from_instance_id).and_return "i-0app1"
+      allow(subject).to receive(:backup_database!)
+      allow(Subspace::Ec2).to receive(:stop_instances)
+      allow(subject).to receive(:terraform).and_return terraform
+    end
+
+    let(:terraform) { double refresh_state: nil }
+
+    it "refreshes the state before checking for a clean plan" do
+      subject.stop
+
+      expect(terraform).to have_received(:refresh_state).ordered
+      expect(subject).to have_received(:check!).with(no_args).ordered
+    end
+
+    it "dumps the old server's database, then stops it and records stopped", :aggregate_failures do
+      subject.stop
+
+      expect(subject).to have_received(:backup_database!).with("production-app1").ordered
+      expect(Subspace::Ec2).to have_received(:stop_instances)
+        .with(["i-0app1"], profile: a_string_starting_with("subspace-"), region: "us-west-2").ordered
+      expect(reread_phase).to eq "stopped"
+    end
+
+    it "warns about missing workers before asking", :aggregate_failures do
+      subject.stop
+
+      expect(subject).to have_received(:warn_missing_workers!).ordered
+      expect(subject).to have_received(:ask).with("Continue? [no] ").ordered
+    end
+
+    it "names the old server's instance before asking", :aggregate_failures do
+      subject.stop
+
+      expect(subject).to have_received(:say)
+        .with("This dumps production-app1's database, then stops production-app1 (i-0app1) without").ordered
+      expect(subject).to have_received(:ask).ordered
+    end
+
+    it "says nothing about redis" do
+      subject.stop
+
+      expect(subject).not_to have_received(:say).with(a_string_matching(/Redis is not copied/))
+    end
+
+    context "when the server runs redis" do
+      let(:roles) { "      - postgresql\n      - redis\n" }
+
+      it "warns that jobs left in the old server's redis are lost, before asking", :aggregate_failures do
+        subject.stop
+
+        expect(subject).to have_received(:say)
+          .with(a_string_matching(/Jobs still queued, scheduled or retrying\s+in redis on production-app1/)).ordered
+        expect(subject).to have_received(:ask).ordered
+      end
+    end
+
+    context "when the operator does not confirm" do
+      before { allow(subject).to receive(:ask).and_return "" }
+
+      it "dumps and stops nothing", :aggregate_failures do
+        expect { subject.stop }.to raise_error SystemExit, /Aborted/
+        expect(subject).not_to have_received :backup_database!
+        expect(Subspace::Ec2).not_to have_received :stop_instances
+        expect(reread_phase).to eq "cutover"
+      end
+    end
+
+    context "when the backup fails" do
+      before { allow(subject).to receive(:backup_database!) { abort "empty" } }
+
+      it "does not stop the old server", :aggregate_failures do
+        expect { subject.stop }.to raise_error SystemExit
+        expect(Subspace::Ec2).not_to have_received :stop_instances
+        expect(reread_phase).to eq "cutover"
+      end
+    end
+
+    context "when stopping the instance fails" do
+      before { allow(Subspace::Ec2).to receive(:stop_instances) { abort "stop failed" } }
+
+      it "records that the dump was taken", :aggregate_failures do
+        expect { subject.stop }.to raise_error SystemExit
+        expect(subject).to have_received :backup_database!
+        expect(reread_phase).to eq "stopping"
+      end
+    end
+
+    context "when a previous stop did not finish" do
+      before { Subspace::Upgrade::State.read("production").tap { |state| state["phase"] = "stopping" }.save }
+
+      it "only stops the old server", :aggregate_failures do
+        subject.stop
+
+        expect(subject).to have_received(:check!).with(clean_plan: false)
+        expect(terraform).not_to have_received :refresh_state
+        expect(subject).not_to have_received :warn_missing_workers!
+        expect(subject).not_to have_received :ask
+        expect(subject).not_to have_received :backup_database!
+        expect(Subspace::Ec2).to have_received(:stop_instances)
+          .with(["i-0app1"], profile: a_string_starting_with("subspace-"), region: "us-west-2")
+        expect(reread_phase).to eq "stopped"
+      end
+    end
+
+    context "before the cutover" do
+      before { Subspace::Upgrade::State.read("production").tap { |state| state["phase"] = "copied" }.save }
+
+      it "refuses", :aggregate_failures do
+        expect { subject.stop }.to raise_error SystemExit, /requires cutover/
+        expect(subject).not_to have_received :backup_database!
+      end
     end
   end
 
@@ -664,12 +781,21 @@ describe Subspace::Upgrade::Workhorse do
       expect(reread_phase).to eq "cutover"
     end
 
+    it "warns about missing workers once the new server is live", :aggregate_failures do
+      subject.cutover
+
+      expect(subject).to have_received(:assert_not_in_maintenance_mode!).with("production-app2").ordered
+      expect(subject).to have_received(:warn_missing_workers!).ordered
+      expect(subject).to have_received(:next_step_for).with("cutover").ordered
+    end
+
     context "when the new server does not serve the domain" do
       before { allow(subject).to receive(:serves_domain?).with("203.0.113.2").and_return false }
 
       it "does not move the elastic IP", :aggregate_failures do
         expect { subject.cutover }.to raise_error SystemExit
         expect(subject).not_to have_received :flip_active_instance!
+        expect(subject).not_to have_received :warn_missing_workers!
         expect(reread_phase).to eq "copied"
       end
     end
@@ -683,6 +809,7 @@ describe Subspace::Upgrade::Workhorse do
         expect(subject).to have_received(:check!).with(clean_plan: false)
         expect(subject).not_to have_received(:serves_domain?).with("203.0.113.2")
         expect(subject).to have_received(:flip_active_instance!)
+        expect(subject).to have_received :warn_missing_workers!
         expect(reread_phase).to eq "cutover"
       end
     end
@@ -941,8 +1068,9 @@ describe Subspace::Upgrade::Workhorse do
   describe "#finalize" do
     before do
       Subspace::Upgrade::State.read("production").tap do |state|
-        state["phase"] = "cutover"
+        state["phase"] = "stopped"
         state["from_slot"] = "1"
+        state["backup_path"] = "db/backups/production-app1-20261208T000000Z.dump"
       end.save
       allow(subject).to receive(:ask).and_return "production-app1"
       allow(subject).to receive(:backup_database!)
@@ -964,7 +1092,7 @@ describe Subspace::Upgrade::Workhorse do
     it "records finalizing before terraform destroys the old slot", :aggregate_failures do
       subject.finalize
 
-      expect(subject).to have_received(:backup_database!).with("production-app1")
+      expect(subject).not_to have_received :backup_database!
       expect(subject).to have_received(:apply!).with({
         %(module.workhorse.aws_instance.single["1"]) => ["delete"],
         "module.workhorse.aws_security_group.single" => ["update"]
@@ -972,20 +1100,21 @@ describe Subspace::Upgrade::Workhorse do
       expect(reread_phase).to eq "finalized"
     end
 
-    it "says the redis cluster is not involved" do
+    it "names the dump --stop took before asking", :aggregate_failures do
       subject.finalize
 
-      expect(subject).not_to have_received(:say).with(a_string_matching(/Redis is not copied/))
+      expect(subject).to have_received(:say)
+        .with(a_string_matching(/only the dump --stop took \(db\/backups\/production-app1-20261208T000000Z\.dump\)/)).ordered
+      expect(subject).to have_received(:ask).ordered
     end
 
     context "when the server runs redis" do
       let(:roles) { "      - postgresql\n      - redis\n" }
 
-      it "warns that jobs left in the old server's redis are lost" do
+      it "leaves the redis warning to --stop" do
         subject.finalize
 
-        expect(subject).to have_received(:say)
-          .with(a_string_matching(/Jobs still queued, scheduled or retrying\s+in redis on production-app1 are lost at --finalize/))
+        expect(subject).not_to have_received(:say).with(a_string_matching(/Redis is not copied/))
       end
     end
 
@@ -1006,21 +1135,19 @@ describe Subspace::Upgrade::Workhorse do
     context "when the confirmation is not the old hostname" do
       before { allow(subject).to receive(:ask).and_return "y" }
 
-      it "refuses before backing up or destroying anything", :aggregate_failures do
+      it "refuses before destroying anything", :aggregate_failures do
         expect { subject.finalize }.to raise_error SystemExit
-        expect(subject).not_to have_received :backup_database!
         expect(subject).not_to have_received :apply!
-        expect(reread_phase).to eq "cutover"
+        expect(reread_phase).to eq "stopped"
       end
     end
 
-    context "when the backup fails" do
-      before { allow(subject).to receive(:backup_database!) { abort "empty" } }
+    context "right after the cutover" do
+      before { Subspace::Upgrade::State.read("production").tap { |state| state["phase"] = "cutover" }.save }
 
-      it "does not destroy the old slot", :aggregate_failures do
-        expect { subject.finalize }.to raise_error SystemExit
+      it "refuses until --stop", :aggregate_failures do
+        expect { subject.finalize }.to raise_error SystemExit, /requires stopped or finalizing/
         expect(subject).not_to have_received :apply!
-        expect(reread_phase).to eq "cutover"
       end
     end
 
@@ -1129,12 +1256,38 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject.send(:next_step_for, "copied")).not_to include "Redis is not copied"
     end
 
+    it "points to --stop after the cutover", :aggregate_failures do
+      text = subject.send(:next_step_for, "cutover")
+      expect(text).to include "subspace upgrade production --stop"
+      expect(text).not_to include "--finalize"
+    end
+
+    it "points back to --stop when a stop did not finish", :aggregate_failures do
+      Subspace::Upgrade::State.read("production").tap { |state| state["backup_path"] = "db/backups/production-app1.dump" }.save
+
+      text = subject.send(:next_step_for, "stopping")
+      expect(text).to include "subspace upgrade production --stop"
+      expect(text).to include "db/backups/production-app1.dump"
+    end
+
+    it "points to --finalize once stopped and names the dump", :aggregate_failures do
+      Subspace::Upgrade::State.read("production").tap { |state| state["backup_path"] = "db/backups/production-app1.dump" }.save
+
+      text = subject.send(:next_step_for, "stopped")
+      expect(text).to include "subspace upgrade production --finalize"
+      expect(text).to include "db/backups/production-app1.dump"
+    end
+
     context "when the server runs redis" do
       let(:roles) { "      - postgresql\n      - redis\n" }
 
       it "warns after the copy that jobs left in the old server's redis are lost" do
         expect(subject.send(:next_step_for, "copied"))
           .to match(/Redis is not copied to the new server\.  Jobs still queued, scheduled or retrying\n\s*in redis on production-app1 are lost at --finalize/)
+      end
+
+      it "warns after the cutover that jobs left in the old server's redis are lost" do
+        expect(subject.send(:next_step_for, "cutover")).to match(/Redis is not copied to the new server/)
       end
     end
   end
@@ -1208,6 +1361,180 @@ describe Subspace::Upgrade::Workhorse do
         expect(subject).not_to have_received :playbook
         expect(Subspace::Upgrade::State.read("production")["site_response"]).to eq "200"
       end
+    end
+  end
+
+  describe "#record_worker_units!" do
+    let(:path) { File.expand_path "tmp/subspace/production-worker-units" }
+    let(:listing) { "delayed_job_default0.service\nsidekiq.service\n" }
+
+    before do
+      allow(subject).to receive(:record_worker_units!).and_call_original
+      allow(subject).to receive(:playbook) do |*, worker_units_file:, **|
+        File.write worker_units_file, listing
+        true
+      end
+    end
+
+    it "records the workers running on the old server", :aggregate_failures do
+      subject.send :record_worker_units!
+
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_worker_units", "production-app1", upgrade_host: "production-app1", worker_units_file: path)
+      expect(Subspace::Upgrade::State.read("production")["worker_units"]).to eq ["delayed_job_default0.service", "sidekiq.service"]
+      expect(File).not_to exist path
+    end
+
+    context "when the old server runs no workers" do
+      let(:listing) { "" }
+
+      it "records an empty list" do
+        subject.send :record_worker_units!
+
+        expect(Subspace::Upgrade::State.read("production")["worker_units"]).to eq []
+      end
+    end
+
+    context "when a previous attempt recorded them" do
+      before { Subspace::Upgrade::State.read("production").tap { |state| state["worker_units"] = ["sidekiq.service"] }.save }
+
+      it "keeps them, since the old server's workers may be stopped now", :aggregate_failures do
+        subject.send :record_worker_units!
+
+        expect(subject).not_to have_received :playbook
+        expect(Subspace::Upgrade::State.read("production")["worker_units"]).to eq ["sidekiq.service"]
+      end
+    end
+
+    context "when the listing fails" do
+      before { allow(subject).to receive(:playbook).and_return false }
+
+      it "aborts without recording", :aggregate_failures do
+        expect { subject.send :record_worker_units! }.to raise_error SystemExit, /Could not list the workers running on production-app1/
+        expect(Subspace::Upgrade::State.read("production").data).not_to have_key "worker_units"
+      end
+    end
+  end
+
+  describe "#warn_missing_workers!" do
+    before do
+      allow(subject).to receive(:warn_missing_workers!).and_call_original
+      Subspace::Upgrade::State.read("production").tap do |state|
+        state["worker_units"] = worker_units
+      end.save
+      allow(subject).to receive(:worker_units).with("production-app2").and_return running
+    end
+
+    let(:worker_units) { ["delayed_job_ai1.service", "delayed_job_default0.service"] }
+
+    context "when the new server runs every worker the old one did" do
+      let(:running) { ["delayed_job_ai1.service", "delayed_job_default0.service", "sidekiq.service"] }
+
+      it "says nothing" do
+        subject.send :warn_missing_workers!
+
+        expect(subject).not_to have_received :say
+      end
+    end
+
+    context "when a worker is missing" do
+      let(:running) { ["delayed_job_ai1.service"] }
+
+      it "names it and both servers", :aggregate_failures do
+        subject.send :warn_missing_workers!
+
+        expect(subject).to have_received(:say)
+          .with("WARNING: delayed_job_default0.service ran on production-app1 but is not active on production-app2.")
+        expect(subject).to have_received(:say).with("Start it and read the unit logs.")
+      end
+
+      it "points at delayed_job.target" do
+        subject.send :warn_missing_workers!
+
+        expect(subject).to have_received(:say)
+          .with("A deploy that restarts delayed_job with a glob skips units that are not running; restart delayed_job.target instead.")
+      end
+    end
+
+    context "when only a sidekiq worker is missing" do
+      let(:worker_units) { ["sidekiq.service"] }
+      let(:running) { [] }
+
+      it "warns without the delayed_job advice", :aggregate_failures do
+        subject.send :warn_missing_workers!
+
+        expect(subject).to have_received(:say)
+          .with("WARNING: sidekiq.service ran on production-app1 but is not active on production-app2.")
+        expect(subject).not_to have_received(:say).with(a_string_matching(/delayed_job\.target/))
+      end
+    end
+
+    context "when several workers are missing" do
+      let(:running) { [] }
+
+      it "names them all", :aggregate_failures do
+        subject.send :warn_missing_workers!
+
+        expect(subject).to have_received(:say)
+          .with("WARNING: delayed_job_ai1.service, delayed_job_default0.service ran on production-app1 but are not active on production-app2.")
+        expect(subject).to have_received(:say).with("Start them and read the unit logs.")
+      end
+    end
+
+    context "when the workers cannot be listed" do
+      let(:running) { nil }
+
+      it "warns that the check could not run, without aborting", :aggregate_failures do
+        expect { subject.send :warn_missing_workers! }.not_to raise_error
+        expect(subject).to have_received(:say).with(a_string_matching(/WARNING: could not list the workers running on production-app2/))
+      end
+    end
+  end
+
+  describe "#worker_units" do
+    let(:path) { File.expand_path "tmp/subspace/production-worker-units" }
+
+    before do
+      allow(subject).to receive(:playbook) do |*, worker_units_file:, **|
+        File.write worker_units_file, "delayed_job_default0.service\n"
+        true
+      end
+    end
+
+    it "lists the host's running workers and removes the listing", :aggregate_failures do
+      expect(subject.send(:worker_units, "production-app2")).to eq ["delayed_job_default0.service"]
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_worker_units", "production-app2", upgrade_host: "production-app2", worker_units_file: path)
+      expect(File).not_to exist path
+    end
+
+    context "when the playbook fails" do
+      before do
+        allow(subject).to receive(:playbook) do |*, worker_units_file:, **|
+          File.write worker_units_file, "delayed_job_default0.service\n"
+          false
+        end
+      end
+
+      it "returns nil and removes the listing", :aggregate_failures do
+        expect(subject.send(:worker_units, "production-app2")).to be_nil
+        expect(File).not_to exist path
+      end
+    end
+  end
+
+  describe "#from_instance_id" do
+    let(:terraform) { double }
+
+    before do
+      Subspace::Upgrade::State.read("production").tap { |state| state["from_slot"] = "1" }.save
+      allow(terraform).to receive(:output).with("instances")
+        .and_return("1" => { "id" => "i-0app1" }, "2" => { "id" => "i-0app2" })
+      allow(subject).to receive(:terraform).and_return terraform
+    end
+
+    it "reads the old slot's instance id from terraform" do
+      expect(subject.send(:from_instance_id)).to eq "i-0app1"
     end
   end
 
@@ -1325,6 +1652,15 @@ describe Subspace::Upgrade::Workhorse do
 
         expect(subject).to have_received(:playbook).with("upgrade_release", %w[production-app1 production-app2], upgrade_hosts: "production-app1,production-app2")
       end
+    end
+
+    it "records the old server's workers before asking to open the window", :aggregate_failures do
+      subject.copy_db
+
+      expect(subject).to have_received(:record_site_response!).ordered
+      expect(subject).to have_received(:record_worker_units!).ordered
+      expect(subject).to have_received(:ask).with("Continue? [no] ").ordered
+      expect(subject).to have_received(:stop_application!).with("production-app1").ordered
     end
 
     it "checks the copy, which reports the database size, before asking to open the window", :aggregate_failures do
