@@ -47,9 +47,11 @@ module Subspace
       def migrate
         if converted?
           check_module_version!
+          check_module_files!
           check_module_variables!
           apply_moves!
         else
+          check_clean_plan!
           print_migration!
         end
       end
@@ -316,7 +318,7 @@ module Subspace
         apply!({})
         say ""
         say "#{env} is on instance slots.  Delete the moved blocks from #{config.path},"
-        say "commit the config diff, then `subspace upgrade #{env} --check`."
+        say "commit the config diff, then `subspace upgrade #{env} --status`."
       end
 
       # Limited to both hosts, since the playbook reads which units the old worker runs.

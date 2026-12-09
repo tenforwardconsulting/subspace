@@ -30,7 +30,7 @@ module Subspace
             say "}"
           end
           say ""
-          say "Then `subspace upgrade #{env} --revendor`, `terraform init`, and"
+          say "Then `subspace upgrade #{env} --revendor`, `terraform init -upgrade`, and"
           say "`subspace upgrade #{env} --migrate` again to apply them."
         end
 
@@ -167,11 +167,14 @@ module Subspace
                    subspace upgrade #{env} --migrate
               2. Paste them into #{config.path} as it says.
               3. Re-vendor and install the module:
-                   subspace upgrade #{env} --revendor   # copies the module from subspace #{Subspace::VERSION}, keeps a .bak
-                   terraform init
+                   subspace upgrade #{env} --revendor   # copies the module from subspace #{Subspace::VERSION}
+                   terraform init -upgrade
               4. Apply the moves in one reviewed plan that must change no resource:
                    subspace upgrade #{env} --migrate
               5. Delete the moved blocks and commit the config diff.
+
+            Or paste this into a Claude session to have it walk you through the migration:
+              Follow #{MIGRATION_SKILL}
           EOS
         end
       end

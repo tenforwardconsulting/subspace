@@ -59,7 +59,7 @@ module Subspace
       end
 
       def plan_changes
-        run("plan", "-input=false", "-out=#{PLAN_FILE}") or abort "terraform plan failed"
+        run("plan", "-input=false", "-out=#{PLAN_FILE}") or abort "\nsubspace: terraform plan failed"
         JSON.parse(capture("show", "-json", PLAN_FILE))
           .fetch("resource_changes", [])
           .reject { |change| change["change"]["actions"] == ["no-op"] }

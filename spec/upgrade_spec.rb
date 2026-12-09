@@ -91,4 +91,10 @@ describe Subspace::Upgrade do
       end
     end
   end
+
+  describe "MIGRATION_SKILL" do
+    it "points at the skill shipped in the gem" do
+      expect(File).to exist(described_class::MIGRATION_SKILL)
+    end
+  end
 end

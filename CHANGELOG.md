@@ -19,6 +19,7 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * `subspace inventory capistrano` now gives the `db` role to only the first worker host. (Behaviour change, not breaking, for anything with more than one worker.)
   * `subspace init` builds new servers from Ubuntu 26.04 (resolute) instead of 24.04 (noble)
   * `subspace init` copies the workhorse terraform module out of the gem (`terraform/modules/workhorse`) into the project, with a `module.yml` manifest recording the subspace version and file checksums, instead of referencing it by git URL
+  * Vendored terraform modules are managed per file: `subspace upgrade <env> --own FILE` takes a file over, `--revendor` updates the rest and prints upstream changes to owned files as a diff, and `--check` refuses while a managed file has been edited.  `checksums:` manifests convert on the next `--revendor` or `--own`.
 
 ## 3.1.3
   * Fix `postgresql_privs` argument to be `login_db` instead of `database`
