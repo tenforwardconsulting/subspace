@@ -17,6 +17,8 @@ require 'subspace/commands/secrets'
 require 'subspace/commands/terraform'
 require 'subspace/commands/maintain'
 require 'subspace/commands/maintenance_mode.rb'
+require 'subspace/commands/hosts'
+require 'subspace/commands/completion'
 
 class Subspace::Cli
   include Commander::Methods
@@ -159,6 +161,24 @@ class Subspace::Cli
         EOS
       c.option "--env ENVIRONMENT", "Optional: Limit function to a specific environment (aka group)"
       c.when_called Subspace::Commands::Inventory
+    end
+
+    command :hosts do |c|
+      c.syntax = 'subspace hosts'
+      c.summary = 'List the inventory host names, one per line'
+      c.when_called Subspace::Commands::Hosts
+    end
+
+    command :completion do |c|
+      c.syntax = 'subspace completion [bash|zsh]'
+      c.summary = 'Print a shell completion script'
+      c.description = <<~EOS
+        Completes subspace commands, and host names for ssh, exec and bootstrap.
+
+        bash: add `eval "$(subspace completion bash)"` to ~/.bashrc
+        zsh:  add `eval "$(subspace completion zsh)"` to ~/.zshrc, after compinit
+        EOS
+      c.when_called Subspace::Commands::Completion
     end
 
     run!

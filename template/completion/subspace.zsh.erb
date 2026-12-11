@@ -1,0 +1,10 @@
+_subspace() {
+  if (( CURRENT == 2 )); then
+    compadd -- <%= commands.join(' ') %>
+  elif (( CURRENT == 3 )); then
+    case $words[2] in
+      ssh|exec|bootstrap) compadd -- ${(f)"$(subspace hosts 2>/dev/null)"} ;;
+    esac
+  fi
+}
+compdef _subspace subspace
