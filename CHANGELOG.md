@@ -11,6 +11,8 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * Stops showing color if you `sudo su`
 
 ## Unreleased
+
+## 3.1.4
   * Add `subspace hosts` and `subspace completion [bash|zsh]` for tab-completing host names
   * Allow unattended-upgrades to update nginx from the nginx.org repo
   * Report nginx_version and openssl_version stats
