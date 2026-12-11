@@ -11,6 +11,7 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * Stops showing color if you `sudo su`
 
 ## Unreleased
+  * Add `subspace hosts` and `subspace completion [bash|zsh]` for tab-completing host names
   * Allow unattended-upgrades to update nginx from the nginx.org repo
   * Report nginx_version and openssl_version stats
   * Add daily cron job (also run during maintain and on reboot) that reports restart_needed, nginx_version and openssl_version stats

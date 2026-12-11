@@ -161,6 +161,16 @@ You can also use this command to automatically create a local version of `config
 
 This can get you up and running quickly in development securely.
 
+### `subspace completion [bash|zsh]`
+
+Prints a shell completion script that tab-completes subspace commands, and inventory host names for `ssh`, `exec` and `bootstrap` (via `subspace hosts`).
+
+    # ~/.bashrc
+    eval "$(subspace completion bash)"
+
+    # ~/.zshrc, after compinit
+    eval "$(subspace completion zsh)"
+
 ## Procedure for updating on projects
 
 When subspace is updated, you should also update it for projects that use it. If subspace is locked to a specific version in the a project's gemfile, you'll need to update that to the new release number, first. Make sure this won't introduce any breaking changes by [looking at the changelog](https://github.com/tenforwardconsulting/subspace/blob/master/CHANGELOG.md).
