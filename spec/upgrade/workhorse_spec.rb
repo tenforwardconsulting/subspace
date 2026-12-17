@@ -16,6 +16,7 @@ describe Subspace::Upgrade::Workhorse do
     <<~HCL
       module workhorse {
         source = "./modules/workhorse"
+        aws_region = "us-west-2"
 
         instances = {
           "1" = {
@@ -38,11 +39,13 @@ describe Subspace::Upgrade::Workhorse do
   end
 
   let(:options) { double }
+  let(:roles) { "      - postgresql\n" }
 
   subject { described_class.new "production", options }
 
   before do
     File.write "config/subspace/terraform/production/main.tf", main_tf
+    File.write "config/subspace/production.yml", "---\n- hosts: production\n  roles:\n#{roles}"
     Subspace::Upgrade::State.create("production",
       "template" => "workhorse",
       "phase" => "prepared",
@@ -57,6 +60,7 @@ describe Subspace::Upgrade::Workhorse do
     allow(subject).to receive(:maintenance_mode!)
     allow(subject).to receive(:verify_maintenance_page!)
     allow(subject).to receive(:stop_application!)
+    allow(subject).to receive(:stop_workers!)
     allow(subject).to receive(:open_instance_ssh!)
     allow(subject).to receive(:close_instance_ssh)
     allow(subject).to receive(:check_db_copy!)
@@ -109,6 +113,18 @@ describe Subspace::Upgrade::Workhorse do
     end
   end
 
+  describe "#migrate" do
+    it "tells the operator workhorse migrates by hand" do
+      expect { subject.migrate }.to raise_error SystemExit, /migrate by hand.*To migrate production/m
+    end
+  end
+
+  describe "#stop" do
+    it "says workhorse goes straight to --finalize" do
+      expect { subject.stop }.to raise_error SystemExit, /straight from --cutover to --finalize/
+    end
+  end
+
   describe "#launch" do
     let(:options) { double ami: "ami-0new", ubuntu_release: "noble" }
 
@@ -116,6 +132,7 @@ describe Subspace::Upgrade::Workhorse do
       <<~HCL
         module workhorse {
           source = "./modules/workhorse"
+          aws_region = "us-west-2"
 
           instances = {
             "1" = {
@@ -150,6 +167,14 @@ describe Subspace::Upgrade::Workhorse do
         "module.workhorse.aws_security_group.single" => ["update"]
       }, starting: "launching")
       expect(reread_phase).to eq "launched"
+    end
+
+    it "checks the git tree and subspace key before the terraform checks" do
+      expect(subject).to receive(:assert_clean_git_tree!).ordered
+      expect(subject).to receive(:check_subspace_key!).ordered
+      expect(subject).to receive(:check!).ordered
+
+      subject.launch
     end
 
     it "opens ssh between the servers in the same apply, so copy_db does not have to" do
@@ -269,6 +294,33 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when the active hostname is interpolated" do
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+
+            instances = {
+              "1" = {
+                hostname      = "${var.project_environment}-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = false
+          }
+        HCL
+      end
+
+      it "refuses before recording anything", :aggregate_failures do
+        expect { subject.launch }.to raise_error SystemExit, /hostname is '\$\{var.project_environment\}-app1'/
+        expect(Subspace::Upgrade::State.read("production")["to_slot"]).to be_nil
+        expect(subject).not_to have_received :apply!
+      end
+    end
+
     context "without --ami" do
       let(:options) { double ami: nil, ubuntu_release: "noble" }
 
@@ -280,17 +332,17 @@ describe Subspace::Upgrade::Workhorse do
       it "launches the latest ami for the release", :aggregate_failures do
         subject.launch
 
-        expect(Subspace::Ami).to have_received(:latest).with(release: "noble", profile: "subspace-test_project")
+        expect(Subspace::Ami).to have_received(:latest).with(release: "noble", profile: "subspace-test_project", region: "us-west-2")
         expect(Subspace::Upgrade::State.read("production")["to_ami"]).to eq "ami-0latest"
       end
 
       context "or --ubuntu-release" do
         let(:options) { double ami: nil, ubuntu_release: nil }
 
-        it "records the default release" do
-          subject.launch
-
-          expect(Subspace::Upgrade::State.read("production")["ubuntu_release"]).to eq Subspace::Ami::DEFAULT_RELEASE
+        it "refuses before recording anything", :aggregate_failures do
+          expect { subject.launch }.to raise_error SystemExit, /--ubuntu-release/
+          expect(Subspace::Upgrade::State.read("production")["to_slot"]).to be_nil
+          expect(subject).not_to have_received :apply!
         end
       end
     end
@@ -363,14 +415,34 @@ describe Subspace::Upgrade::Workhorse do
       allow(Subspace::Commands::Bootstrap).to receive(:new)
       allow(subject).to receive(:copy_letsencrypt!)
       allow(subject).to receive(:provision!)
+      allow(subject).to receive(:mask_cron!)
       allow(subject).to receive(:join_tailnet!)
       allow(subject).to receive(:write_capistrano_stage!)
+      allow(subject).to receive(:with_key_in_agent).and_yield
+    end
+
+    it "provisions and joins the tailnet with subspace.pem in the ssh agent", :aggregate_failures do
+      in_agent = false
+      allow(subject).to receive(:with_key_in_agent) { |&block| in_agent = true; block.call; in_agent = false }
+      allow(subject).to receive(:provision!) { expect(in_agent).to be true }
+      allow(subject).to receive(:join_tailnet!) { expect(in_agent).to be true }
+
+      subject.provision
+
+      expect(subject).to have_received(:join_tailnet!)
     end
 
     it "advances to prepared" do
       subject.provision
 
       expect(reread_phase).to eq "prepared"
+    end
+
+    it "masks cron on the new server once provisioned, so it does not run beside the old one", :aggregate_failures do
+      subject.provision
+
+      expect(subject).to have_received(:provision!).with("production-app2").ordered
+      expect(subject).to have_received(:mask_cron!).with("production-app2").ordered
     end
 
     it "joins the tailnet before writing the stage, so the stage gets the tailscale address", :aggregate_failures do
@@ -484,8 +556,18 @@ describe Subspace::Upgrade::Workhorse do
       allow(subject).to receive(:to_public_ip).and_return "203.0.113.2"
       allow(subject).to receive(:flip_active_instance!)
       allow(subject).to receive(:promote_capistrano_stage!)
+      allow(subject).to receive(:start_application!)
+      allow(subject).to receive(:unmask_cron!)
       allow(subject).to receive(:serves_domain?).and_return true
       allow(subject).to receive(:assert_not_in_maintenance_mode!)
+    end
+
+    it "starts the new server's workers and cron once the elastic IP has moved", :aggregate_failures do
+      subject.cutover
+
+      expect(subject).to have_received(:flip_active_instance!).ordered
+      expect(subject).to have_received(:start_application!).with("production-app2").ordered
+      expect(subject).to have_received(:unmask_cron!).with("production-app2").ordered
     end
 
     it "checks the new server on its own address before moving the elastic IP", :aggregate_failures do
@@ -641,6 +723,7 @@ describe Subspace::Upgrade::Workhorse do
       end.save
       allow(subject).to receive(:ask).and_return "production"
       allow(subject).to receive(:start_application!)
+      allow(subject).to receive(:assert_not_in_maintenance_mode!)
       allow(subject).to receive(:remove_host!)
       allow(subject).to receive(:apply!)
     end
@@ -651,6 +734,7 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject).to have_received(:check!).with(clean_plan: false)
       expect(subject).to have_received(:start_application!).with("production-app1")
       expect(subject).to have_received(:maintenance_mode!).with(:off, "production-app1")
+      expect(subject).to have_received(:assert_not_in_maintenance_mode!).with("production-app1")
       expect(subject).to have_received(:apply!)
       expect(Subspace::Upgrade::State).not_to be_exist "production"
     end
@@ -663,6 +747,16 @@ describe Subspace::Upgrade::Workhorse do
         "module.workhorse.aws_security_group.single" => ["update"]
       }, starting: "aborting")
       expect(subject.config.allow_instance_ssh).to eq false
+    end
+
+    context "when the old server does not come back" do
+      before { allow(subject).to receive(:assert_not_in_maintenance_mode!) { abort "production-app1 is serving traffic but did not pass its post-cutover check." } }
+
+      it "keeps the new server and leaves the window open for a retry", :aggregate_failures do
+        expect { subject.abort_upgrade }.to raise_error SystemExit
+        expect(subject).not_to have_received :apply!
+        expect(Subspace::Upgrade::State.read("production")["window_open"]).to be true
+      end
     end
 
     context "when the destroy is declined" do
@@ -705,6 +799,45 @@ describe Subspace::Upgrade::Workhorse do
         expect(subject).to have_received(:check!).with(clean_plan: false)
         expect(subject).not_to have_received :start_application!
         expect(subject).to have_received(:apply!)
+        expect(Subspace::Upgrade::State).not_to be_exist "production"
+      end
+    end
+
+    context "when a previous abort's terraform apply failed after main.tf was saved" do
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+            aws_region = "us-west-2"
+
+            instances = {
+              "1" = {
+                hostname      = "production-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = false
+          }
+        HCL
+      end
+
+      before do
+        Subspace::Upgrade::State.read("production").tap do |state|
+          state["phase"] = "aborting"
+          state["window_open"] = false
+        end.save
+      end
+
+      it "destroys the new slot again", :aggregate_failures do
+        subject.abort_upgrade
+
+        expect(subject).to have_received(:apply!).with({
+          %(module.workhorse.aws_instance.single["2"]) => ["delete"],
+          "module.workhorse.aws_security_group.single" => ["update"]
+        }, starting: "aborting")
         expect(Subspace::Upgrade::State).not_to be_exist "production"
       end
     end
@@ -752,6 +885,23 @@ describe Subspace::Upgrade::Workhorse do
         "module.workhorse.aws_security_group.single" => ["update"]
       }, starting: "finalizing")
       expect(reread_phase).to eq "finalized"
+    end
+
+    it "says the redis cluster is not involved" do
+      subject.finalize
+
+      expect(subject).not_to have_received(:say).with(a_string_matching(/Redis is not copied/))
+    end
+
+    context "when the server runs redis" do
+      let(:roles) { "      - postgresql\n      - redis\n" }
+
+      it "warns that jobs left in the old server's redis are lost" do
+        subject.finalize
+
+        expect(subject).to have_received(:say)
+          .with(a_string_matching(/Jobs still queued, scheduled or retrying\s+in redis on production-app1 are lost at --finalize/))
+      end
     end
 
     it "closes ssh between the servers in the same apply that destroys the old slot" do
@@ -832,6 +982,74 @@ describe Subspace::Upgrade::Workhorse do
     end
   end
 
+  describe "#check_remote_storage!" do
+    let(:found_none) { true }
+
+    before { allow(subject).to receive(:playbook).and_return found_none }
+
+    it "looks for files under shared on the active server" do
+      subject.send :check_remote_storage!
+
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_local_files", "production-app1", upgrade_host: "production-app1")
+    end
+
+    context "when the active server holds files the upgrade does not copy" do
+      let(:found_none) { false }
+
+      it "aborts" do
+        expect { subject.send :check_remote_storage! }.to raise_error SystemExit, /upgrade_local_files failed on production-app1/
+      end
+    end
+  end
+
+  describe "#stop_workers!" do
+    before do
+      allow(subject).to receive(:stop_workers!).and_call_original
+      allow(subject).to receive(:playbook).and_return true
+    end
+
+    it "quiesces the workers only, leaving puma serving" do
+      subject.send :stop_workers!, "production-app2"
+
+      expect(subject).to have_received(:playbook)
+        .with("upgrade_quiesce", "production-app2", upgrade_host: "production-app2", quiesce_units: "'sidekiq*' 'resque*' 'delayed_job*'")
+    end
+  end
+
+  describe "#next_step_for" do
+    before do
+      File.write "config/subspace/inventory.yml", "all:\n  hosts:\n    production-app2:\n      ansible_host: 100.64.0.2\n  children: {}\n"
+      allow(subject).to receive(:next_step_for).and_call_original
+      allow(subject).to receive(:to_public_ip).and_return "203.0.113.2"
+    end
+
+    it "points verification at the new server's public address, not its tailscale address" do
+      %w[prepared copied].each do |phase|
+        text = subject.send(:next_step_for, phase)
+        expect(text).to include "https://203.0.113.2/"
+        expect(text).not_to include "https://100.64.0.2/"
+      end
+    end
+
+    it "warns against deploying to the new server before cutover" do
+      expect(subject.send(:next_step_for, "copied")).to include "Don't deploy to production_upgrade until --cutover"
+    end
+
+    it "says nothing about redis after the copy" do
+      expect(subject.send(:next_step_for, "copied")).not_to include "Redis is not copied"
+    end
+
+    context "when the server runs redis" do
+      let(:roles) { "      - postgresql\n      - redis\n" }
+
+      it "warns after the copy that jobs left in the old server's redis are lost" do
+        expect(subject.send(:next_step_for, "copied"))
+          .to match(/Redis is not copied to the new server\.  Jobs still queued, scheduled or retrying\n\s*in redis on production-app1 are lost at --finalize/)
+      end
+    end
+  end
+
   describe "#backup_database!" do
     let(:dump) { "pg_dump output" }
 
@@ -847,7 +1065,8 @@ describe Subspace::Upgrade::Workhorse do
 
       state = Subspace::Upgrade::State.read "production"
       expect(subject).to have_received(:playbook)
-        .with("db_dump", "production-app1", upgrade_host: "production-app1", db_dump_dest: File.expand_path(state["backup_path"]))
+        .with("db_dump", "production-app1", upgrade_host: "production-app1", db_dump_dest: File.expand_path(state["backup_path"]),
+          db_dump_key: File.expand_path("config/subspace/subspace.pem"))
       expect(state["backup_path"]).to match %r{\Adb/backups/production-app1-\d{8}T\d{6}Z\.dump\z}
       expect(state["backup_bytes"]).to eq dump.bytesize
       expect(state["backup_sha256"]).to eq Digest::SHA256.hexdigest(dump)
@@ -932,7 +1151,31 @@ describe Subspace::Upgrade::Workhorse do
     end
 
     context "when --launch left ssh between the servers open" do
-      let(:main_tf) { super().sub("allow_instance_ssh = false", "allow_instance_ssh = true") }
+      let(:main_tf) do
+        <<~HCL
+          module workhorse {
+            source = "./modules/workhorse"
+            aws_region = "us-west-2"
+
+            instances = {
+              "1" = {
+                hostname      = "production-app1"
+                ami           = "ami-0abc"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+              "2" = {
+                hostname      = "production-app2"
+                ami           = "ami-0def"
+                instance_type = "t3.medium"
+                volume_size   = 20
+              }
+            }
+            active_instance = "1"
+            allow_instance_ssh = true
+          }
+        HCL
+      end
 
       it "copies without an apply" do
         subject.copy_db
@@ -948,12 +1191,27 @@ describe Subspace::Upgrade::Workhorse do
       expect(subject).to have_received(:db_copy!).with("production-app1", "production-app2", overwrite: false)
     end
 
+    it "stops the new server's workers before copying, so they do not run the copied jobs", :aggregate_failures do
+      subject.copy_db
+
+      expect(subject).to have_received(:stop_application!).with("production-app1").ordered
+      expect(subject).to have_received(:stop_workers!).with("production-app2").ordered
+      expect(subject).to have_received(:db_copy!).ordered
+    end
+
     it "records the site's response and checks the destination before opening the window", :aggregate_failures do
       subject.copy_db
 
       expect(subject).to have_received(:record_site_response!).ordered
       expect(subject).to have_received(:check_db_copy!).ordered
       expect(subject).to have_received(:maintenance_mode!).with(:on, "production-app1").ordered
+    end
+
+    it "checks the copy, which reports the database size, before asking to open the window", :aggregate_failures do
+      subject.copy_db
+
+      expect(subject).to have_received(:check_db_copy!).ordered
+      expect(subject).to have_received(:ask).ordered
     end
 
     context "when the source cannot ssh to the destination" do
@@ -983,6 +1241,35 @@ describe Subspace::Upgrade::Workhorse do
       it "stays prepared" do
         expect { subject.copy_db }.to raise_error "pg_restore failed"
         expect(reread_phase).to eq "prepared"
+      end
+    end
+  end
+
+  describe "#slot_summary" do
+    before { allow(subject).to receive(:state).and_return(state) }
+
+    context "with no upgrade in progress" do
+      let(:state) { {} }
+
+      it "is empty before a slot is picked" do
+        expect(subject.send :slot_summary).to eq([])
+      end
+    end
+
+    context "with a slot picked" do
+      let(:state) do
+        {
+          "from_slot" => "1",
+          "from_ami" => "ami-0abc",
+          "to_slot" => "2",
+          "to_ami" => "ami-0def"
+        }
+      end
+
+      it "names both slots and their amis once one is picked" do
+        expect(subject.send :slot_summary).to eq(
+          ["Slots:     1 (ami-0abc) => 2 (ami-0def)"]
+        )
       end
     end
   end

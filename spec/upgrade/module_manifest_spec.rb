@@ -71,15 +71,5 @@ describe Subspace::Upgrade::ModuleManifest do
         expect(described_class.modified_files(module_dir)).to eq ["route53.tf"]
       end
     end
-
-    context "with a manifest from a git clone" do
-      before do
-        described_class.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
-      end
-
-      it "lists every file" do
-        expect(described_class.modified_files(module_dir)).to eq described_class.checksums(module_dir).keys
-      end
-    end
   end
 end

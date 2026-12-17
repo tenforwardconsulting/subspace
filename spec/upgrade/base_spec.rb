@@ -171,6 +171,15 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when the plan leaves out an address the step permits" do
+      let(:changes) { expected_changes }
+
+      it "applies the saved plan" do
+        subject.send :apply!, subject.send(:instance_ssh_change).merge(subject.send(:address, "aws_eip.single") => ["create"])
+        expect(terraform).to have_received :apply_plan
+      end
+    end
+
     context "when the operator declines the plan" do
       let(:changes) { close_changes }
 
@@ -209,6 +218,45 @@ describe Subspace::Upgrade::Workhorse do
         expect { subject.send :open_instance_ssh! }.to raise_error SystemExit
         expect(File.read(subject.config.path)).to eq applied
         expect(subject.config.allow_instance_ssh).to eq false
+      end
+    end
+  end
+
+  describe "#status" do
+    context "with no upgrade in progress" do
+      it "says how to start one" do
+        subject.status
+
+        expect(subject).to have_received(:say).with(/No upgrade in progress for production/)
+      end
+    end
+
+    context "with the maintenance window open" do
+      before do
+        Subspace::Upgrade::State.create("production",
+          "template" => "workhorse",
+          "phase" => "prepared",
+          "window_open" => true,
+          "from_hostname" => "production-app1",
+          "to_hostname" => "production-app2").save
+      end
+
+      it "reports the window and that the servers can ssh to each other", :aggregate_failures do
+        subject.status
+
+        expect(subject).to have_received(:say).with(/maintenance window is OPEN: production-app1/)
+        expect(subject).to have_received(:say).with(/can ssh to each other until --finalize/)
+      end
+    end
+
+    context "with allow_instance_ssh left on before --launch" do
+      before { Subspace::Upgrade::State.create("production", "template" => "workhorse", "phase" => "initialized").save }
+
+      it "warns and says how to close it", :aggregate_failures do
+        subject.status
+
+        expect(subject).to have_received(:say).with(/WARNING: allow_instance_ssh is still true/)
+        expect(subject).to have_received(:say).with(/--close-instance-ssh/)
       end
     end
   end
@@ -252,35 +300,16 @@ describe Subspace::Upgrade::Workhorse do
   describe "#check_module_version!" do
     let(:module_dir) { "config/subspace/terraform/production/modules/workhorse" }
 
-    def write_manifest(template: "workhorse", version: "3.1.1")
+    def write_manifest(template: "workhorse")
       FileUtils.mkdir_p module_dir
-      File.write File.join(module_dir, "module.yml"), YAML.dump("template" => template, "version" => version)
+      File.write File.join(module_dir, "module.yml"), YAML.dump("template" => template, "version" => Subspace::VERSION)
     end
 
-    context "when the vendored module is at the minimum version" do
+    context "when the vendored module is for this template" do
       before { write_manifest }
 
       it "returns without aborting" do
         expect { subject.send :check_module_version! }.not_to raise_error
-      end
-    end
-
-    context "when the vendored module was vendored by an older subspace" do
-      before { write_manifest version: "3.1.0" }
-
-      it "aborts with the migration instructions" do
-        expect { subject.send :check_module_version! }.to raise_error SystemExit, /3\.1\.0 \(needs >= 3\.1\.1\).*To migrate production/m
-      end
-    end
-
-    context "when the vendored module was cloned by git ref" do
-      before do
-        FileUtils.mkdir_p module_dir
-        Subspace::Upgrade::ModuleManifest.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
-      end
-
-      it "tells the operator to delete the manifest" do
-        expect { subject.send :check_module_version! }.to raise_error SystemExit, /cloned from https:\/\/example\.com\/workhorse\.git at v2\.0\.0.*delete.*module\.yml/m
       end
     end
 
@@ -332,7 +361,7 @@ describe Subspace::Upgrade::Workhorse do
         let(:variables) { %w[instances active_instance] }
 
         before do
-          Subspace::Upgrade::ModuleManifest.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
+          File.write File.join(module_dir, "module.yml"), YAML.dump("template" => "workhorse", "version" => Subspace::VERSION)
         end
 
         it "aborts naming it" do
@@ -365,7 +394,7 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
-    %w[launching launched prepared copied cutting_over cutover].each do |phase|
+    %w[launching launched prepared copied cutting_over cutover aborting].each do |phase|
       context "when #{phase}" do
         before { Subspace::Upgrade::State.create("production", "phase" => phase).save }
 
@@ -375,7 +404,7 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
-    %w[initialized finalizing finalized aborting].each do |phase|
+    %w[initialized finalizing finalized].each do |phase|
       context "when #{phase}" do
         before { Subspace::Upgrade::State.create("production", "phase" => phase).save }
 
@@ -414,6 +443,34 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
+    context "when the pem has a passphrase" do
+      let(:authorized) { File.read "#{pem}.pub" }
+
+      before { system "ssh-keygen", "-q", "-p", "-P", "", "-N", "secret", "-f", pem, exception: true }
+
+      # Without -P, ssh-keygen asks for the passphrase on the terminal, so stub that run.
+      before do
+        allow(Open3).to receive(:capture3).and_call_original
+        allow(Open3).to receive(:capture3).with("ssh-keygen", "-y", "-f", pem).and_return prompted
+      end
+
+      context "and the user enters it" do
+        let(:prompted) { [authorized, "", instance_double(Process::Status, success?: true)] }
+
+        it "lets ssh-keygen ask for it" do
+          expect { subject.send :check_subspace_key! }.not_to raise_error
+        end
+      end
+
+      context "and the user gets it wrong" do
+        let(:prompted) { ["", "incorrect passphrase supplied to decrypt private key\n", instance_double(Process::Status, success?: false)] }
+
+        it "aborts with ssh-keygen's reason" do
+          expect { subject.send :check_subspace_key! }.to raise_error SystemExit, /Could not read a public key from #{pem}: incorrect passphrase/
+        end
+      end
+    end
+
     context "when state has no key pair" do
       let(:authorized) { nil }
 
@@ -441,6 +498,14 @@ describe Subspace::Upgrade::Workhorse do
 
       it "aborts with the migration instructions" do
         expect { subject.send :check_state_fingerprint! }.to raise_error SystemExit, /unkeyed aws_instance\.single.*To migrate production/m
+      end
+    end
+
+    context "with a count-indexed instance" do
+      let(:addresses) { ["module.workhorse.aws_instance.single[0]", "module.workhorse.aws_eip.single"] }
+
+      it "aborts with the migration instructions" do
+        expect { subject.send :check_state_fingerprint! }.to raise_error SystemExit, /unkeyed aws_instance\.single/
       end
     end
 
@@ -526,6 +591,14 @@ describe Subspace::Upgrade::Workhorse do
       expect { subject.send :check_tailscale! }.not_to raise_error
     end
 
+    context "when the playbook names the tailscale role with role:" do
+      let(:roles) { "      - common\n      - role: tailscale\n" }
+
+      it "returns" do
+        expect { subject.send :check_tailscale! }.not_to raise_error
+      end
+    end
+
     context "when the playbook does not include the tailscale role" do
       let(:roles) { "      - common\n" }
 
@@ -545,6 +618,7 @@ describe Subspace::Upgrade::Workhorse do
 
   describe "#check_remote_storage!" do
     before do
+      allow(subject).to receive(:playbook).and_return true
       FileUtils.mkdir_p "config/environments"
       File.write "config/environments/production.rb", "  config.active_storage.service = :#{service}\n"
       File.write "config/storage.yml", <<~YAML
@@ -654,6 +728,12 @@ describe Subspace::Upgrade::Workhorse do
       expect(Subspace::Upgrade::ModuleManifest.read(module_dir)["version"]).to eq Subspace::VERSION
     end
 
+    it "prints the migration instructions" do
+      subject.revendor
+
+      expect(subject).to have_received(:say).with(/To migrate production/)
+    end
+
     context "when the vendored module was edited since it was vendored" do
       before do
         FileUtils.mkdir_p File.dirname(module_dir)
@@ -676,19 +756,6 @@ describe Subspace::Upgrade::Workhorse do
       end
     end
 
-    context "when the vendored module was cloned by git ref" do
-      before do
-        FileUtils.mkdir_p module_dir
-        File.write File.join(module_dir, "variables.tf"), "# cloned\n"
-        Subspace::Upgrade::ModuleManifest.write module_dir, template: "workhorse", repo: "https://example.com/workhorse.git", ref: "v2.0.0"
-      end
-
-      it "aborts and leaves it in place", :aggregate_failures do
-        expect { subject.revendor }.to raise_error SystemExit, /cloned from/
-        expect(Dir.exist?("#{module_dir}.bak")).to be false
-      end
-    end
-
     context "when an untouched module is already vendored" do
       before do
         FileUtils.mkdir_p File.dirname(module_dir)
@@ -700,6 +767,12 @@ describe Subspace::Upgrade::Workhorse do
 
         expect(Dir.exist?("#{module_dir}.bak")).to be true
         expect(Subspace::Upgrade::ModuleManifest.modified_files(module_dir)).to eq []
+      end
+
+      it "does not print the migration instructions" do
+        subject.revendor
+
+        expect(subject).not_to have_received(:say).with(/To migrate production/)
       end
     end
   end

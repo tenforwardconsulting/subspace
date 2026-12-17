@@ -10,7 +10,7 @@ module Subspace
       attr_reader :data
 
       def self.path_for(env)
-        File.join "config/subspace/terraform", env, FILENAME
+        File.join Terraform.dir_for(env), FILENAME
       end
 
       def self.exist?(env)

@@ -1,0 +1,26 @@
+---
+# The upgrade copies only the database and /etc/letsencrypt to the new server, so any
+# other file under shared/ is lost when --finalize destroys this one.  What subspace
+# provisions and what a deploy rebuilds is skipped.
+- name: Find files the upgrade would leave behind
+  hosts: "{{ upgrade_host }}"
+  gather_facts: false
+  tasks:
+    - name: List the files under shared that are not rebuilt
+      shell: >-
+        cd /u/apps/{{ project_name }}/shared &&
+        find . \( -path ./log -o -path ./tmp -o -path ./bundle -o -path ./vendor/bundle
+        -o -path ./node_modules -o -path ./public/assets -o -path ./public/packs
+        -o -path ./config/database.yml -o -path ./config/application.yml -o -path ./config/puma
+        -o -path ./db/backups -o -path ./db/backup.sh \) -prune -o -type f -print
+      changed_when: false
+      register: local_files
+
+    - name: Assert there are none
+      assert:
+        that: local_files.stdout_lines | length == 0
+        fail_msg: >-
+          /u/apps/{{ project_name }}/shared on {{ inventory_hostname }} holds files
+          `subspace upgrade` does not copy to the new server, and --finalize destroys this one:
+          {{ local_files.stdout_lines[:20] | join(", ") }}{{ " ..." if local_files.stdout_lines | length > 20 else "" }}.
+          Move them to S3, or delete them if they are not needed.
