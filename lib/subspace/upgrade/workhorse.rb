@@ -50,7 +50,7 @@ module Subspace
         add_to_group! state["to_hostname"], "upgrade"
 
         state.advance! "launched"
-        say next_step_for "launched"
+        say_next_step "launched"
       end
 
       def provision
@@ -71,7 +71,7 @@ module Subspace
         write_capistrano_stage!
 
         state.advance! "prepared"
-        say next_step_for "prepared"
+        say_next_step "prepared"
       end
 
       # Opens the maintenance window and moves the data, but leaves the elastic IP where it
@@ -110,7 +110,7 @@ module Subspace
         db_copy! state["from_hostname"], state["to_hostname"], overwrite: overwrite
         state.advance! "copied"
 
-        say next_step_for "copied"
+        say_next_step "copied"
       end
 
       def cutover
@@ -143,7 +143,7 @@ module Subspace
         assert_not_in_maintenance_mode! state["to_hostname"]
         warn_missing_workers!
 
-        say next_step_for "cutover"
+        say_next_step "cutover"
       end
 
       def stop
@@ -170,7 +170,7 @@ module Subspace
         Ec2.stop_instances [from_instance_id], profile: aws_profile, region: config.aws_region
 
         state.advance! "stopped"
-        say next_step_for "stopped"
+        say_next_step "stopped"
       end
 
       def abort_upgrade

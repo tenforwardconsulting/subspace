@@ -65,9 +65,7 @@ module Subspace
         say "Backup:    #{state["backup_path"]} (#{state["backup_bytes"]} bytes)" if state["backup_path"]
         state["log"].to_a.each { |entry| say "  #{entry["at"]}  #{entry["phase"]}" }
         say_status_notes
-
-        say ""
-        say "Next:      #{next_step_for state.phase}"
+        say_next_step state.phase
       end
 
       def init
@@ -81,7 +79,8 @@ module Subspace
         State.create(env, "template" => template,
           "started_at" => Time.now.utc.iso8601,
           "phase" => "initialized").save
-        say "Wrote #{State.path_for env}.  Next: subspace upgrade #{env} --launch --ubuntu-release <release>"
+        say "Wrote #{State.path_for env}."
+        say_next_step "initialized"
       end
 
       def revendor
@@ -149,6 +148,17 @@ module Subspace
       end
 
       def say_status_notes
+      end
+
+      def say_next_step(phase)
+        terminal = HighLine.default_instance
+        lines = next_step_for(phase).to_s.chomp.lines(chomp: true).map do |line|
+          line.match?(/\A\s*(\d+\.\s+)?subspace upgrade /) ? terminal.color(line, :bold) : line
+        end
+        say ["",
+          terminal.color("━━ subspace upgrade · #{env} · #{phase} ".ljust(80, "━"), :bold, :cyan),
+          *lines,
+          terminal.color("━" * 80, :cyan)].join("\n")
       end
 
       def update_module_files!

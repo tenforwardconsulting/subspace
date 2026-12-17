@@ -81,7 +81,7 @@ module Subspace
         to_hostnames.each { |hostname| add_to_group! hostname, "upgrade" }
 
         state.advance! "launched"
-        say next_step_for "launched"
+        say_next_step "launched"
       end
 
       def provision
@@ -99,7 +99,7 @@ module Subspace
         write_capistrano_stage!
 
         state.advance! "prepared"
-        say next_step_for "prepared"
+        say_next_step "prepared"
       end
 
       def copy_db
@@ -141,7 +141,7 @@ module Subspace
 
         state.advance! "cutover"
         FileUtils.rm_f capistrano_stage_path
-        say next_step_for "cutover"
+        say_next_step "cutover"
       end
 
       def stop
@@ -158,7 +158,7 @@ module Subspace
         Ec2.stop_instances old_instances.map(&:last), profile: aws_profile, region: config.aws_region
 
         state.advance! "stopped"
-        say next_step_for "stopped"
+        say_next_step "stopped"
       end
 
       def finalize
