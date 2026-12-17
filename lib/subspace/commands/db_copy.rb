@@ -1,12 +1,13 @@
 require 'subspace/commands/base'
 require 'subspace/upgrade/terraform'
 class Subspace::Commands::DbCopy < Subspace::Commands::Base
-  def initialize(args, options, overwrite: false, check_only: false)
+  def initialize(args, options, overwrite: false, check_only: false, schema_only: false)
     @source = args[0] || options.from
     @destination = args[1] || options.to
     @options = options
     @overwrite = overwrite
     @check_only = check_only
+    @schema_only = schema_only
     run
   end
 
@@ -28,6 +29,8 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
 
     if @check_only
       say "Checking that #{@destination} can take the copy and #{@source} can ssh to it."
+    elsif @schema_only
+      say "Copying the #{env} schema from #{@source} to #{@destination}."
     else
       say "Copying the #{env} database from #{@source} to #{@destination}."
     end
@@ -45,7 +48,7 @@ class Subspace::Commands::DbCopy < Subspace::Commands::Base
     # opened without forwarding.  subspace.pem has to be in the agent being forwarded.
     with_mitogen_disabled do
       with_key_in_agent do
-        unless ansible_playbook(File.join(playbook_dir, "db_copy.yml"),
+        unless ansible_playbook(File.join(playbook_dir, @schema_only ? "db_schema_copy.yml" : "db_copy.yml"),
           *(@check_only ? ["--tags", "db_copy_check"] : []),
           "-e", extra_vars.to_json)
           abort "db_copy from #{@source} to #{@destination} failed."

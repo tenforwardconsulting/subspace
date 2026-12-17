@@ -4,6 +4,7 @@ module Subspace
       module Checks
         def check!(clean_plan: true)
           check_module_version!
+          check_module_files!
           check_module_variables!
           check_root_outputs!
           check_state_fingerprint!
@@ -23,6 +24,25 @@ module Subspace
           if manifest["template"] != template
             abort "#{module_dir} is a #{manifest["template"]} module, not #{template}."
           end
+
+          unless manifest.key? "files"
+            abort <<~EOS
+              #{File.join module_dir, ModuleManifest::FILENAME} predates per-file module management, so subspace can't tell which files are yours.
+
+              Paste this into a Claude session to have it walk you through moving #{env} onto a vendored module:
+                Follow #{MIGRATION_SKILL}
+            EOS
+          end
+        end
+
+        def check_module_files!
+          return unless ModuleManifest.statuses(template, module_dir).value? :drifted
+
+          module_files_table.each { |line| say line }
+          abort <<~EOS
+            Files in #{module_dir} have changed since subspace vendored them (drifted, above).
+            Restore each one, or take it over with `subspace upgrade #{env} --own FILE`, then re-run.
+          EOS
         end
 
         # A manifest can lie about a locally edited module, so check the source itself
@@ -174,11 +194,12 @@ module Subspace
           when 0 then nil
           when 2
             abort <<~EOS
-              `terraform plan` for #{env} is not empty.  An upgrade started from a dirty plan
+
+              subspace: `terraform plan` for #{env} is not empty.  An upgrade started from a dirty plan
               inherits whatever drift is already there.  Reconcile it first.
             EOS
           else
-            abort "`terraform plan` for #{env} failed (exit #{status})."
+            abort "\nsubspace: `terraform plan` for #{env} failed (exit #{status})."
           end
         end
       end

@@ -11,7 +11,7 @@
       uris: "https://packages.redis.io/deb"
       components: [main]
       suites: [ "{{ ansible_facts['distribution_release'] }}" ]
-      signed_by: https://packages.redis.io/gpg
+      signed_by: https://packages.redis.io/keys/deb
 
   - name: Install Redis from official repo
     become: true

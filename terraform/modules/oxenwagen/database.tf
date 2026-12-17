@@ -16,4 +16,5 @@ resource "aws_db_instance" "production" {
   storage_encrypted         = true
   final_snapshot_identifier = var.final_snapshot_identifier
   snapshot_identifier       = var.snapshot_identifier
+  copy_tags_to_snapshot     = var.copy_tags_to_snapshot
 }

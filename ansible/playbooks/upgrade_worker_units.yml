@@ -1,0 +1,21 @@
+---
+# Lists the background worker units running on a host into worker_units_file, so the
+# new server can be held to what the old one ran.
+- name: List the running background units
+  hosts: "{{ upgrade_host }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Find the running background units
+      shell: >-
+        systemctl list-units --type=service --state=active --no-legend --plain
+        'sidekiq*' 'resque*' 'delayed_job*' | awk '{print $1}'
+      changed_when: false
+      register: running_units
+
+    - name: Record the running units
+      become: false
+      delegate_to: localhost
+      copy:
+        content: "{{ running_units.stdout }}"
+        dest: "{{ worker_units_file }}"
