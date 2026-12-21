@@ -13,7 +13,7 @@ module Subspace
 
         def check_module_version!
           if manifest.nil?
-            abort <<~EOS
+            fail_check <<~EOS
               #{env} is not on a #{template} module vendored by subspace: no #{ModuleManifest::FILENAME}
               in #{module_dir}.
 
@@ -22,11 +22,11 @@ module Subspace
           end
 
           if manifest["template"] != template
-            abort "#{module_dir} is a #{manifest["template"]} module, not #{template}."
+            fail_check "#{module_dir} is a #{manifest["template"]} module, not #{template}."
           end
 
           unless manifest.key? "files"
-            abort <<~EOS
+            fail_check <<~EOS
               #{File.join module_dir, ModuleManifest::FILENAME} predates per-file module management, so subspace can't tell which files are yours.
 
               Paste this into a Claude session to have it walk you through moving #{env} onto a vendored module:
@@ -39,7 +39,7 @@ module Subspace
           return unless ModuleManifest.statuses(template, module_dir).value? :drifted
 
           module_files_table.each { |line| say line }
-          abort <<~EOS
+          fail_check <<~EOS
             Files in #{module_dir} have changed since subspace vendored them (drifted, above).
             Restore each one, or take it over with `subspace upgrade #{env} --own FILE`, then re-run.
           EOS
@@ -48,7 +48,7 @@ module Subspace
         # A manifest can lie about a locally edited module, so check the source itself
         def check_module_variables!
           unless Dir.exist? module_source_dir
-            abort "#{module_source_dir} does not exist.  Run `terraform init` in #{Terraform.dir_for env} first."
+            fail_check "#{module_source_dir} does not exist.  Run `terraform init` in #{Terraform.dir_for env} first."
           end
 
           variables = Dir[File.join(module_source_dir, "*.tf")].map { |file| File.read file }.join
@@ -57,7 +57,7 @@ module Subspace
           end
           return if missing.empty?
 
-          abort <<~EOS
+          fail_check <<~EOS
             #{module_source_dir} does not declare #{missing.join(", ")}, so it cannot be upgraded
             even though its manifest claims subspace #{manifest["version"]}.  It has probably been edited locally.
 
@@ -74,7 +74,7 @@ module Subspace
           end
           return if missing.empty?
 
-          abort <<~EOS
+          fail_check <<~EOS
             #{config.path} does not re-export #{missing.join(", ")} from module.#{config.module_name}.
             The upgrade reads these with `terraform output`, which only sees root outputs.
 
@@ -91,14 +91,14 @@ module Subspace
         def check_state_fingerprint!
           addresses = terraform.state_list
           if addresses.empty?
-            abort "`terraform state list` returned nothing in #{Terraform.dir_for env}.  Has it been applied?"
+            fail_check "`terraform state list` returned nothing in #{Terraform.dir_for env}.  Has it been applied?"
           end
 
           missing = self.class::STATE_REQUIRES.reject { |type| addresses.any? { |a| a.include? type } }
           present = self.class::STATE_FORBIDS.select { |type| addresses.any? { |a| a.include? type } }
 
           if missing.any? || present.any?
-            abort <<~EOS
+            fail_check <<~EOS
               #{env} is recorded as a #{template} environment, but its terraform state does not
               look like one.  Refusing to run a #{template} upgrade against it.
 
@@ -112,7 +112,7 @@ module Subspace
           end
           return if unkeyed.empty?
 
-          abort <<~EOS
+          fail_check <<~EOS
             #{env}'s terraform state still holds an unkeyed #{unkeyed.join ", "}.
             Instance slots have to exist before anything can be added beside them.
 
@@ -123,7 +123,7 @@ module Subspace
         def check_ubuntu_release!
           return if options.ami || options.ubuntu_release
 
-          abort "Name the ubuntu release to build the new #{template} servers from, e.g. --ubuntu-release #{Subspace::Ami::DEFAULT_RELEASE}, or give --ami."
+          fail_check "Name the ubuntu release to build the new #{template} servers from, e.g. --ubuntu-release #{Subspace::Ami::DEFAULT_RELEASE}, or give --ami."
         end
 
         # EC2 only installs the key pair at launch, so a mismatch leaves the new server
@@ -131,14 +131,14 @@ module Subspace
         def check_subspace_key!
           pem = subspace_pem
           authorized = terraform.key_pair_public_key
-          abort "No aws_key_pair in #{env}'s terraform state to check #{pem} against." if authorized.nil?
+          fail_check "No aws_key_pair in #{env}'s terraform state to check #{pem} against." if authorized.nil?
 
           derived, error, status = Open3.capture3("ssh-keygen", "-y", "-P", "", "-f", pem)
           derived, error, status = Open3.capture3("ssh-keygen", "-y", "-f", pem) unless status.success?
-          abort "Could not read a public key from #{pem}: #{error.strip}" unless status.success?
+          fail_check "Could not read a public key from #{pem}: #{error.strip}" unless status.success?
           return if derived.split[0, 2] == authorized.split[0, 2]
 
-          abort <<~EOS
+          fail_check <<~EOS
             The aws_key_pair in #{env}'s terraform state is not the public half of #{pem},
             so a new server would not accept it.
 
@@ -156,7 +156,7 @@ module Subspace
           service = File.read(environment)[/^\s*config\.active_storage\.service\s*=\s*[:"']?(\w+)/, 1]
           return unless service && YAML.safe_load(File.read("config/storage.yml"), aliases: true).dig(service, "service") == "Disk"
 
-          abort <<~EOS
+          fail_check <<~EOS
             #{environment} stores Active Storage uploads on local disk (:#{service}).  `subspace upgrade`
             does not copy them to the new server.  Move them to S3 first.
           EOS
@@ -167,7 +167,7 @@ module Subspace
         def check_tailscale!
           playbook_path = "config/subspace/#{env}.yml"
           unless File.read(playbook_path).match?(/^\s*-\s*(role:\s*)?tailscale\s*$/)
-            abort "#{playbook_path} does not include the tailscale role.  `subspace upgrade` needs every server on the tailnet."
+            fail_check "#{playbook_path} does not include the tailscale role.  `subspace upgrade` needs every server on the tailnet."
           end
 
           off_tailnet = inventory.groups.fetch(env).host_list.reject do |name|
@@ -175,7 +175,7 @@ module Subspace
           end
           return if off_tailnet.empty?
 
-          abort <<~EOS
+          fail_check <<~EOS
             #{off_tailnet.join(", ")} #{off_tailnet.one? ? "is" : "are"} not addressed by tailscale IP in config/subspace/inventory.yml.
             Set ansible_host to each server's `tailscale ip -4`, and point the server lines in
             config/deploy/#{env}.rb at it too, so neither changes when the elastic IP moves.
@@ -193,13 +193,13 @@ module Subspace
           case status
           when 0 then nil
           when 2
-            abort <<~EOS
+            fail_check <<~EOS
 
               subspace: `terraform plan` for #{env} is not empty.  An upgrade started from a dirty plan
               inherits whatever drift is already there.  Reconcile it first.
             EOS
           else
-            abort "\nsubspace: `terraform plan` for #{env} failed (exit #{status})."
+            fail_check "\nsubspace: `terraform plan` for #{env} failed (exit #{status})."
           end
         end
       end

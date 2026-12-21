@@ -36,7 +36,7 @@ module oxenwagen {
   project_name = "<%= project_name %>"
   project_environment =  "<%= @env %>"
   aws_region = "<%= @aws_region %>"
-  lb_health_check_path = "/"
+  lb_health_check_path = "/up"
   subspace_public_key = file("../../subspace.pem.pub")
 
   # Slots are permanent terraform state addresses; never renumber them.

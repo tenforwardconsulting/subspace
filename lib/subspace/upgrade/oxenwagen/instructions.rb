@@ -93,12 +93,9 @@ module Subspace
                 2. bundle exec cap #{env}_upgrade deploy
                    Don't push to the branch #{env} deploys from until --cutover is done, so the new servers
                    stay on the commit the old ones run (--cutover refuses if they differ)
-                3. Verify each new web server, one at a time: open a tunnel, browse http://localhost:8080,
-                   then stop the tunnel before the next
-                     #{to_hostnames("web").map { |name| "ssh -N -L 8080:localhost:80 ubuntu@#{inventory.hosts[name]&.vars&.dig("ansible_host")}" }.join("\n       ")}
-                4. Check that jobs on #{to_hostnames("worker").join ", "} are not failing: their job logs, and the
-                   retry, dead or failed queues
-                5. subspace upgrade #{env} --cutover
+                3. Check that the background units on each new worker are active:
+                     #{to_hostnames("worker").map { |name| "ssh ubuntu@#{inventory.hosts[name]&.vars&.dig("ansible_host")} systemctl list-units 'sidekiq*' 'resque*' 'delayed_job*'" }.join("\n       ")}
+                4. subspace upgrade #{env} --cutover   # requires a 200 from /up on each new web server
 
               The old web servers are still serving all traffic, but the new workers are already
               running #{env}'s jobs alongside the old ones.

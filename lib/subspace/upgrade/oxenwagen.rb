@@ -29,9 +29,15 @@ module Subspace
       }
 
       def check
-        abort "#{config.path} is still on #{template}'s count-based variables.\n\n#{migration_instructions}" unless converted?
+        fail_check "#{config.path} is still on #{template}'s count-based variables.\n\n#{migration_instructions}" unless converted?
         check_has_workers!
         check_elastic_ip_headroom! unless State.exist? env
+        check_health_endpoint!
+        super
+      end
+
+      def init
+        check_health_endpoint!
         super
       end
 
@@ -114,6 +120,7 @@ module Subspace
         state.require_phase! "prepared", "cutting_over"
         if state.phase == "prepared"
           check!
+          check_health_endpoint!
           to_hostnames("web").each { |hostname| verify_deployed! hostname }
           slots_for("worker").each_value { |slot| verify_worker! slot["from_hostname"], slot["to_hostname"] }
           check_same_release!
@@ -233,7 +240,58 @@ module Subspace
       def check_has_workers!
         return if config.instances("worker_instances").any?
 
-        abort "#{config.path} has no worker_instances.  `subspace upgrade` needs at least one worker to hold the db role."
+        fail_check "#{config.path} has no worker_instances.  `subspace upgrade` needs at least one worker to hold the db role."
+      end
+
+      # The load balancer and --cutover judge a web server by /up, so it has to answer the load
+      # balancer's plain http request and fail when the server can't reach its database.
+      def check_health_endpoint!
+        fixes = []
+
+        route = File.read("config/routes.rb")[%r{^\s*get\s+["']/?up["'].*$}]
+        if route.nil? || route.include?("rails/health#show")
+          fixes << <<~EOS
+            Route /up to a health check that also checks the database.  In config/routes.rb:
+              get "up" => "health#show", as: :rails_health_check
+
+            And in app/controllers/health_controller.rb:
+              class HealthController < Rails::HealthController
+                def show
+                  ActiveRecord::Base.connection.execute("SELECT 1")
+                  super
+                end
+              end
+          EOS
+          if File.exist?("Gemfile.lock") && File.read("Gemfile.lock").match?(/^    redis \(/)
+            fixes.last << "#{project_name} uses redis, so ping it in #show too, at the url #{project_name} connects to it with.\n"
+          end
+        end
+
+        environment_path = "config/environments/#{env}.rb"
+        environment = File.exist?(environment_path) ? File.read(environment_path) : ""
+        if environment.match?(/^\s*config\.force_ssl\s*=\s*true/) && !environment.match?(%r{^\s*config\.ssl_options\s*=.*/up})
+          fixes << <<~EOS
+            #{environment_path} forces ssl, which redirects the load balancer's plain http request
+            before it reaches /up.  Exempt it there:
+              config.ssl_options = { redirect: { exclude: ->(request) { request.path == "/up" } } }
+          EOS
+        end
+
+        unless config.lb_health_check_path == "/up"
+          fixes << <<~EOS
+            Once /up is deployed, point the load balancer's health check at it in #{config.path}
+            and apply:
+              lb_health_check_path = "/up"
+          EOS
+        end
+        return if fixes.empty?
+
+        fail_check <<~EOS
+          #{env} has no /up health check for the load balancer and --cutover to judge its web servers by.
+
+          #{fixes.join "\n"}
+          Re-run `subspace upgrade #{env} --check` until it passes.
+        EOS
       end
 
       # A web slot that is not attached to the load balancer is left over from an upgrade that
@@ -242,7 +300,7 @@ module Subspace
         detached = config.instances("web_instances").keys - config.list_argument("lb_instances")
         return if detached.empty?
 
-        abort <<~EOS
+        fail_check <<~EOS
           #{config.path} has web slots that are not in lb_instances: #{detached.join ", "}.
           A previous upgrade did not finish.  Finalize or abort it before starting another.
         EOS
@@ -253,7 +311,7 @@ module Subspace
       def check_old_set_attached!
         return if (from_slots("web") - config.list_argument("lb_instances")).empty?
 
-        abort <<~EOS
+        fail_check <<~EOS
           #{from_hostnames("web").join ", "} #{from_hostnames("web").one? ? "is" : "are"} already out of #{env}'s load balancer and
           #{to_hostnames("web").join ", "} #{to_hostnames("web").one? ? "is" : "are"} serving.  There is no --abort from here.
           Finish with `subspace upgrade #{env} --cutover`.
@@ -267,7 +325,7 @@ module Subspace
         headroom = Ec2.elastic_ip_headroom profile: aws_profile, region: config.aws_region
         return if headroom >= needed
 
-        abort <<~EOS
+        fail_check <<~EOS
           Upgrading #{env} needs #{needed} more elastic IPs and this region has room for #{headroom}.
           Raise the EC2-VPC Elastic IP quota before starting, or the launch stops half-applied.
         EOS
@@ -338,7 +396,7 @@ module Subspace
         hosts = from_hostnames("web") + to_hostnames("web") + to_hostnames("worker")
         return if playbook "upgrade_release", hosts, upgrade_hosts: hosts.join(",")
 
-        abort "The servers are not all on the same release, so assets would 404 during the overlap.  " \
+        fail_check "The servers are not all on the same release, so assets would 404 during the overlap.  " \
               "Deploy the same commit with both bundle exec cap #{env} deploy and bundle exec cap #{env}_upgrade deploy."
       end
 

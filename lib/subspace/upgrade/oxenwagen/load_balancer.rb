@@ -37,7 +37,7 @@ module Subspace
         def check_lb_record!(key, done, slots)
           return unless state[key] && !done
 
-          abort <<~EOS
+          fail_check <<~EOS
             #{State.path_for env} says #{key} is true, but lb_instances in #{config.path}
             says it has not happened for slot#{"s" unless slots.one?} #{slots.join ", "}.
             One of the two has been edited by hand.  Reconcile them before continuing.

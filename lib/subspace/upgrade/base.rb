@@ -151,12 +151,20 @@ module Subspace
       end
 
       def say_next_step(phase)
+        say boxed(phase, next_step_for(phase))
+      end
+
+      def fail_check(message)
+        abort boxed("check failed", message)
+      end
+
+      def boxed(title, text)
         terminal = HighLine.default_instance
-        lines = next_step_for(phase).to_s.chomp.lines(chomp: true).map do |line|
+        lines = text.to_s.chomp.lines(chomp: true).map do |line|
           line.match?(/\A\s*(\d+\.\s+)?subspace upgrade /) ? terminal.color(line, :bold) : line
         end
-        say ["",
-          terminal.color("━━ subspace upgrade · #{env} · #{phase} ".ljust(80, "━"), :bold, :cyan),
+        ["",
+          terminal.color("━━ subspace upgrade · #{env} · #{title} ".ljust(80, "━"), :bold, :cyan),
           *lines,
           terminal.color("━" * 80, :cyan)].join("\n")
       end
