@@ -69,6 +69,10 @@ module Subspace
         @source[/^[ \t]*aws_region[ \t]*=[ \t]*"([^"]*)"/, 1] or raise "#{path} has no `aws_region`."
       end
 
+      def lb_health_check_path
+        @source[/^[ \t]*lb_health_check_path[ \t]*=[ \t]*"([^"]*)"/, 1]
+      end
+
       def has_argument?(name)
         @source.match?(/^[ \t]*#{name}[ \t]*=/)
       end

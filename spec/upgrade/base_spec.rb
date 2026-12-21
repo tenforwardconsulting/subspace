@@ -776,6 +776,14 @@ describe Subspace::Upgrade::Workhorse do
     end
   end
 
+  describe "#fail_check" do
+    it "aborts with the message boxed like the next step" do
+      expect { subject.fail_check "Something is wrong.\n" }.to raise_error(SystemExit) { |error|
+        expect(error.message).to match(/━━ subspace upgrade · production · check failed ━+.*\nSomething is wrong\.\n.*━{80}/m)
+      }
+    end
+  end
+
   describe "#check_tailscale!" do
     let(:roles) { "      - common\n      - tailscale\n" }
     let(:app1_address) { "100.67.24.117" }

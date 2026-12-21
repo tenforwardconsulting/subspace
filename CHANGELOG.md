@@ -11,6 +11,9 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * Stops showing color if you `sudo su`
 
 ## Unreleased
+  * `subspace upgrade <env> --check` and `--init` require oxenwagen environments to have an `/up` health check that checks the database, exempt from `force_ssl`, with `lb_health_check_path = "/up"`, and print what to add when they don't
+  * `subspace upgrade <env> --cutover` requires a 200 from `/up` on each new web server, replacing the ssh tunnel step
+  * `subspace init` sets `lb_health_check_path = "/up"` for new oxenwagen environments
 
 ## 3.1.5
   * Add `subspace upgrade <env>` to replace an environment's servers with new ones built from a current AMI, for workhorse and oxenwagen environments

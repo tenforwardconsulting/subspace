@@ -40,3 +40,17 @@
           / on {{ inventory_hostname }} returned {{ response.stdout | trim }} (curl exit {{ response.rc }}),
           but {{ from_host }} returned {{ hostvars[from_host].old_response.stdout | trim }}.
           Read the puma and nginx logs on {{ inventory_hostname }} before cutting over.
+
+    - name: Request /up as the load balancer's health check does
+      command:
+        argv: [curl, -s, -o, /dev/null, -w, "%{http_code}", --max-time, "10", http://localhost/up]
+      changed_when: false
+      failed_when: false
+      register: health
+
+    - name: Assert it is healthy
+      assert:
+        that: health.stdout == "200"
+        fail_msg: >-
+          /up on {{ inventory_hostname }} returned {{ health.stdout }} (curl exit {{ health.rc }}), so the
+          load balancer would not take it.  Read the puma and nginx logs on {{ inventory_hostname }} before cutting over.

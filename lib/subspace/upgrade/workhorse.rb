@@ -263,7 +263,7 @@ module Subspace
         return unless config.allow_instance_ssh
         return if instance_ssh_phase?
 
-        abort <<~EOS
+        fail_check <<~EOS
           allow_instance_ssh is true in #{config.path}, which means the instances in #{env}
           can still ssh to each other.  It should only be open from --launch until --finalize.
 
@@ -426,7 +426,7 @@ module Subspace
         hosts = [state["from_hostname"], state["to_hostname"]]
         return if playbook "upgrade_release", hosts, upgrade_hosts: hosts.join(",")
 
-        abort "#{state["from_hostname"]} and #{state["to_hostname"]} are not on the same release, so their schemas may differ.  " \
+        fail_check "#{state["from_hostname"]} and #{state["to_hostname"]} are not on the same release, so their schemas may differ.  " \
               "Deploy the newer of the two commits with both bundle exec cap #{env} deploy and bundle exec cap #{env}_upgrade deploy."
       end
 
@@ -495,7 +495,7 @@ module Subspace
       def health_check!
         return if serves_domain?
 
-        abort <<~EOS
+        fail_check <<~EOS
           The site is not being served through the elastic IP, which has already moved, so
           #{state["to_hostname"]} is live and holds the only current copy of the data.  Fix it
           there -- do not move the IP back without dealing with the data by hand first.

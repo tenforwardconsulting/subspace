@@ -269,7 +269,7 @@ Once the config is migrated, the upgrade sequence is:
                                                # put a fresh tailscale_auth_key in the vault
     subspace upgrade <env> --provision         # bootstrap/provision them and join the tailnet, re-run until it succeeds
     bundle exec cap <env>_upgrade deploy       # deploy the commit the old servers run; don't push to the deploy branch until --cutover is done
-                                               # verify each web server over an ssh tunnel, and check jobs on the new workers aren't failing
+                                               # check the new workers' background units are active
     subspace upgrade <env> --cutover           # attach new servers to load balancer and remove the old ones
     subspace upgrade <env> --stop              # stop the old servers without destroying them, then check everything still works
     subspace upgrade <env> --finalize          # destroy the old servers

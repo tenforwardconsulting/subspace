@@ -674,6 +674,14 @@ describe Subspace::Upgrade::Oxenwagen do
       RUBY
       File.write "config/deploy/production_upgrade.rb", upgrade_stage
       allow(subject).to receive(:apply!)
+      allow(subject).to receive(:check_health_endpoint!)
+    end
+
+    it "checks the health endpoint before verifying the new servers", :aggregate_failures do
+      subject.cutover
+
+      expect(subject).to have_received(:check_health_endpoint!).ordered
+      expect(subject).to have_received(:playbook).with("upgrade_verify_web", %w[production-web3 production-web1], any_args).ordered
     end
 
     it "hands the workers over before touching the load balancer", :aggregate_failures do
@@ -906,11 +914,9 @@ describe Subspace::Upgrade::Oxenwagen do
       expect(subject.send(:next_step_for, "prepared")).not_to include "cap production deploy"
     end
 
-    it "lists an ssh tunnel for each new web server when prepared" do
-      expect(subject.send(:next_step_for, "prepared")).to include(
-        "ssh -N -L 8080:localhost:80 ubuntu@100.64.0.3\n" \
-        "       ssh -N -L 8080:localhost:80 ubuntu@100.64.0.4\n"
-      )
+    it "lists a background unit check for each new worker when prepared" do
+      expect(subject.send(:next_step_for, "prepared"))
+        .to include "ssh ubuntu@100.64.0.6 systemctl list-units 'sidekiq*' 'resque*' 'delayed_job*'"
     end
 
     context "when the workers run redis" do
@@ -1308,6 +1314,83 @@ describe Subspace::Upgrade::Oxenwagen do
     end
   end
 
+  describe "#init" do
+    it "refuses to start an upgrade without a health endpoint", :aggregate_failures do
+      allow(subject).to receive(:check_health_endpoint!).and_raise SystemExit
+
+      expect { subject.init }.to raise_error SystemExit
+      expect(Subspace::Upgrade::State.exist?("production")).to eq false
+    end
+  end
+
+  describe "#check_health_endpoint!" do
+    let(:route) { %(  get "up" => "health#show", as: :rails_health_check\n) }
+    let(:environment) { %(  config.force_ssl = true\n  config.ssl_options = { redirect: { exclude: ->(request) { request.path == "/up" } } }\n) }
+    let(:main_tf_with_health_check) { main_tf.sub("lb_instances", %(lb_health_check_path = "/up"\n  lb_instances)) }
+
+    before do
+      FileUtils.mkdir_p "config/environments"
+      File.write "config/routes.rb", "Rails.application.routes.draw do\n#{route}end\n"
+      File.write "config/environments/production.rb", environment
+      File.write "config/subspace/terraform/production/main.tf", main_tf_with_health_check
+    end
+
+    it "returns when /up, its ssl exemption and the load balancer path are all set up" do
+      expect { subject.send :check_health_endpoint! }.not_to raise_error
+    end
+
+    context "without an /up route" do
+      let(:route) { "" }
+
+      it "prints the route and controller to add" do
+        expect { subject.send :check_health_endpoint! }.to raise_error SystemExit,
+          /get "up" => "health#show".*class HealthController < Rails::HealthController/m
+      end
+    end
+
+    context "when /up is Rails' own health check, which never touches the database" do
+      let(:route) { %(  get "up" => "rails/health#show", as: :rails_health_check\n) }
+
+      it "aborts" do
+        expect { subject.send :check_health_endpoint! }.to raise_error SystemExit, /also checks the database/
+      end
+    end
+
+    context "when the project uses redis" do
+      let(:route) { "" }
+
+      before { File.write "Gemfile.lock", "GEM\n  specs:\n    redis (5.4.0)\n" }
+
+      it "says to ping redis too" do
+        expect { subject.send :check_health_endpoint! }.to raise_error SystemExit, /uses redis, so ping it/
+      end
+    end
+
+    context "when force_ssl would redirect /up" do
+      let(:environment) { "  config.force_ssl = true\n  # config.ssl_options = { redirect: { exclude: ->(request) { request.path == \"/up\" } } }\n" }
+
+      it "prints the exemption" do
+        expect { subject.send :check_health_endpoint! }.to raise_error SystemExit, /forces ssl.*config\.ssl_options = /m
+      end
+    end
+
+    context "without force_ssl" do
+      let(:environment) { "" }
+
+      it "needs no exemption" do
+        expect { subject.send :check_health_endpoint! }.not_to raise_error
+      end
+    end
+
+    context "when the load balancer still checks another path" do
+      let(:main_tf_with_health_check) { main_tf.sub("lb_instances", %(lb_health_check_path = "/auth/sign_in"\n  lb_instances)) }
+
+      it "prints the path to set" do
+        expect { subject.send :check_health_endpoint! }.to raise_error SystemExit, %r{lb_health_check_path = "/up"}
+      end
+    end
+  end
+
   describe "#check" do
     let(:web_tf) { old_web_tf }
     let(:worker_tf) { old_worker_tf }
@@ -1317,6 +1400,13 @@ describe Subspace::Upgrade::Oxenwagen do
       Subspace::Upgrade::ModuleManifest.vendor "oxenwagen", "config/subspace/terraform/production/modules/oxenwagen"
       allow(subject).to receive(:check_remote_storage!)
       allow(subject).to receive(:check_tailscale!)
+      allow(subject).to receive(:check_health_endpoint!)
+    end
+
+    it "checks the health endpoint" do
+      subject.check
+
+      expect(subject).to have_received(:check_health_endpoint!)
     end
 
     context "without worker servers" do
