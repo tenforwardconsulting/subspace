@@ -14,6 +14,8 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * `subspace upgrade <env> --check` and `--init` require oxenwagen environments to have an `/up` health check that checks the database, exempt from `force_ssl`, with `lb_health_check_path = "/up"`, and print what to add when they don't
   * `subspace upgrade <env> --cutover` requires a 200 from `/up` on each new web server, replacing the ssh tunnel step
   * `subspace init` sets `lb_health_check_path = "/up"` for new oxenwagen environments
+  * The workhorse module reads the account's default VPC instead of managing it as `aws_default_vpc`, which made projects sharing the VPC fight over its tags.  Re-vendoring drops it from terraform state; it is never deleted.
+  * The workhorse module ignores tag changes on its key pair, for projects that share one key pair between environments
 
 ## 3.1.5
   * Add `subspace upgrade <env>` to replace an environment's servers with new ones built from a current AMI, for workhorse and oxenwagen environments
