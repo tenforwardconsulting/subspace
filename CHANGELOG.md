@@ -17,6 +17,7 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * The workhorse module reads the account's default VPC instead of managing it as `aws_default_vpc`, which made projects sharing the VPC fight over its tags.  Re-vendoring drops it from terraform state; it is never deleted.
   * The workhorse module ignores tag changes on its key pair, for projects that share one key pair between environments
   * The oxenwagen module's http to https redirect no longer repeats the host in the path
+  * The oxenwagen module puts workers in the `production-workers` security group instead of `production-webservers`, which allowed http from the load balancer
 
 ## 3.1.5
   * Add `subspace upgrade <env>` to replace an environment's servers with new ones built from a current AMI, for workhorse and oxenwagen environments
