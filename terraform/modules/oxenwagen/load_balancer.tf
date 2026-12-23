@@ -59,7 +59,7 @@ resource "aws_lb_listener" "http" {
   default_action {
     type = "redirect"
     redirect {
-      path        = "/#{host}:443/#{path}"
+      path        = "/#{path}"
       port        = "443"
       protocol    = "HTTPS"
       status_code = "HTTP_301"
