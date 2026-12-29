@@ -1,13 +1,21 @@
-resource "aws_default_vpc" "default" {
-  tags = {
-    Name = "Default VPC"
+# Read, never managed: the account's default VPC is often shared with other projects, and
+# managing it as aws_default_vpc made each project's plan fight over its tags.
+data "aws_vpc" "default" {
+  default = true
+}
+
+# Earlier versions of this module managed it.  Drop it from state without deleting it.
+removed {
+  from = aws_default_vpc.default
+  lifecycle {
+    destroy = false
   }
 }
 
 data "aws_subnets" "default" {
   filter {
     name   = "vpc-id"
-    values = [aws_default_vpc.default.id]
+    values = [data.aws_vpc.default.id]
   }
 }
 
@@ -18,7 +26,7 @@ data "aws_availability_zones" "available" {
 resource "aws_security_group" "single" {
   name        = "${var.project_name} ${var.project_environment} workhorse server"
   description = "Allow inbound web and ssh traffic"
-  vpc_id      = aws_default_vpc.default.id
+  vpc_id      = data.aws_vpc.default.id
   lifecycle {
     create_before_destroy = true
   }
