@@ -18,6 +18,8 @@ This project attempts to follow [semantic versioning](https://semver.org/).
   * The workhorse module ignores tag changes on its key pair, for projects that share one key pair between environments
   * The oxenwagen module's http to https redirect no longer repeats the host in the path
   * The oxenwagen module puts workers in the `production-workers` security group instead of `production-webservers`, which allowed http from the load balancer
+  * The oxenwagen module requires version 6 of the AWS provider.  Upgrade environments on version 4 to the latest 5.x first.
+  * The oxenwagen module attaches the delegated access role's policy with `aws_iam_role_policy_attachment` instead of the deprecated `managed_policy_arns`.  Existing environments plan one new attachment, for the policy the role already has.
 
 ## 3.1.5
   * Add `subspace upgrade <env>` to replace an environment's servers with new ones built from a current AMI, for workhorse and oxenwagen environments
